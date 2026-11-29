@@ -84,6 +84,8 @@ class GeneralistPolicyConfig:
     plan_default: bool = False
     plan_margin_init: float = 4.0
     feature_schema_version: str = GENERALIST_SCHEMA_VERSION
+    # Above 0, the view and the simulator offer a wait of up to this many hours (amendment 61).
+    long_wait_hours: float = 0.0
 
     def __post_init__(self) -> None:
         if self.critic_heads not in CRITIC_HEADS:
@@ -96,7 +98,8 @@ class GeneralistPolicyConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        ObservationSpec(self.charger_budget, self.fleet_assignment, self.plan_conditioned, self.charge_plan)
+        ObservationSpec(self.charger_budget, self.fleet_assignment, self.plan_conditioned, self.charge_plan,
+                        self.long_wait_hours)
         if self.feature_schema_version != GENERALIST_SCHEMA_VERSION:
             raise ValueError(
                 f"checkpoint feature schema {self.feature_schema_version!r} is incompatible "
@@ -105,7 +108,8 @@ class GeneralistPolicyConfig:
 
     @property
     def observation_spec(self) -> ObservationSpec:
-        return ObservationSpec(self.charger_budget, self.fleet_assignment, self.plan_conditioned, self.charge_plan)
+        return ObservationSpec(self.charger_budget, self.fleet_assignment, self.plan_conditioned, self.charge_plan,
+                               self.long_wait_hours)
 
     def save(self, path: str | Path) -> None:
         from algo.checkpoint_io import write_text_atomic

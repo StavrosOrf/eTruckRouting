@@ -1092,3 +1092,126 @@ def test_flag_values_are_replaced_removed_or_added() -> None:
     assert campaign.with_values(flags, {"--b": None, "--a": ["2"], "--d": []}) == ["--a", "2", "--c", "--d"]
     assert campaign.with_values(flags, {}) == flags
 
+
+
+def test_the_hours_aware_arms_are_broad_free_own_with_the_hours_flags_and_are_forked(tmp_path) -> None:
+    from scripts.training.train_generalist_ppo import build_argument_parser
+
+    directory, names = _problems_dir(tmp_path)
+    destination = tmp_path / "suite"
+    arms = ["broad_free_own", "broad_free_own_hinge", "broad_free_own_hweight"]
+    campaign.prepare(
+        destination, "named", "full", 1, bks_from=_bks(tmp_path, names), arms=arms,
+        problems_dir=directory, schedule=998_400, num_envs=6,
+    )
+    manifest = campaign.read_manifest(destination)
+    parser = build_argument_parser()
+    parsed = {}
+    for run in manifest["runs"]:
+        argv = ["--problems", manifest["problems"], "--references", str(destination / "references"),
+                *manifest["common_flags"], "--total-timesteps", "998400", "--seed", str(run["seed"]), *run["flags"]]
+        parsed[run["arm"]] = vars(parser.parse_args(argv))
+    own, hinge, weight = (parsed[arm] for arm in arms)
+    assert {key for key in own if own[key] != hinge[key]} == {
+        "hours_excess_penalty", "hours_excess_margin", "hours_excess_reference", "resume_with_new_reward",
+    }
+    assert (hinge["hours_excess_penalty"], hinge["hours_excess_margin"]) == (8.0, 0.03)
+    assert hinge["hours_excess_reference"] == str(destination / "bks")
+    assert {key for key in own if own[key] != weight[key]} == {"hours_weight", "resume_with_new_reward"}
+    assert weight["hours_weight"] == 8.0
+    # Neither arm clones on its own: each starts from broad_free_own's state after the imitation stage.
+    assert campaign.FORKED_ARMS["broad_free_own_hinge"] == campaign.FORKED_ARMS["broad_free_own_hweight"] == "broad_free_own"
+    run = next(run for run in manifest["runs"] if run["arm"] == "broad_free_own_hinge")
+    assert campaign.awaiting_fork(destination, run)
+
+
+
+def test_the_long_wait_arms_are_the_hinge_plus_the_long_wait_and_are_forked(tmp_path) -> None:
+    """Amendment 61: the hinge at margins 0.03 and 0.045, plus the long wait and the wait cost, forked from broad_free_own."""
+    from scripts.training.train_generalist_ppo import build_argument_parser
+
+    directory, names = _problems_dir(tmp_path)
+    destination = tmp_path / "suite"
+    arms = ["broad_free_own", "broad_free_own_hinge_wait", "broad_free_own_hinge45_wait"]
+    campaign.prepare(
+        destination, "named", "full", 1, bks_from=_bks(tmp_path, names), arms=arms,
+        problems_dir=directory, schedule=998_400, num_envs=6,
+    )
+    manifest = campaign.read_manifest(destination)
+    parser = build_argument_parser()
+    parsed = {}
+    for run in manifest["runs"]:
+        argv = ["--problems", manifest["problems"], "--references", str(destination / "references"),
+                *manifest["common_flags"], "--total-timesteps", "998400", "--seed", str(run["seed"]), *run["flags"]]
+        parsed[run["arm"]] = vars(parser.parse_args(argv))
+    own, wait, wider = (parsed[arm] for arm in arms)
+    changed = {"hours_excess_penalty", "hours_excess_margin", "hours_excess_reference", "resume_with_new_reward",
+               "long_wait_hours", "wait_cost", "resume_with_long_wait"}
+    assert {key for key in own if own[key] != wait[key]} == changed
+    assert {key for key in own if own[key] != wider[key]} == changed
+    assert {key for key in wait if wait[key] != wider[key]} == {"hours_excess_margin"}
+    assert (wait["hours_excess_penalty"], wait["hours_excess_margin"], wider["hours_excess_margin"]) == (8.0, 0.03, 0.045)
+    assert (wait["long_wait_hours"], wait["wait_cost"], wait["resume_with_long_wait"]) == (2.0, 0.01, True)
+    assert campaign.FORKED_ARMS["broad_free_own_hinge_wait"] == campaign.FORKED_ARMS["broad_free_own_hinge45_wait"] == "broad_free_own"
+
+
+def test_the_cost_only_control_is_the_wider_hinge_with_the_wait_cost_and_no_long_wait(tmp_path) -> None:
+    """Amendment 63: broad_free_own_hinge45_cost differs from broad_free_own_hinge45_wait only by the long wait."""
+    from scripts.training.train_generalist_ppo import build_argument_parser
+
+    directory, names = _problems_dir(tmp_path)
+    destination = tmp_path / "suite"
+    arms = ["broad_free_own", "broad_free_own_hinge45_wait", "broad_free_own_hinge45_cost"]
+    campaign.prepare(
+        destination, "named", "full", 1, bks_from=_bks(tmp_path, names), arms=arms,
+        problems_dir=directory, schedule=998_400, num_envs=6,
+    )
+    manifest = campaign.read_manifest(destination)
+    parser = build_argument_parser()
+    parsed = {}
+    for run in manifest["runs"]:
+        argv = ["--problems", manifest["problems"], "--references", str(destination / "references"),
+                *manifest["common_flags"], "--total-timesteps", "998400", "--seed", str(run["seed"]), *run["flags"]]
+        parsed[run["arm"]] = vars(parser.parse_args(argv))
+    own, wait, cost = (parsed[arm] for arm in arms)
+    assert {key for key in wait if wait[key] != cost[key]} == {"long_wait_hours", "resume_with_long_wait"}
+    assert (cost["long_wait_hours"], cost["wait_cost"], cost["resume_with_long_wait"]) == (0.0, 0.01, False)
+    assert {key for key in own if own[key] != cost[key]} == {
+        "hours_excess_penalty", "hours_excess_margin", "hours_excess_reference", "resume_with_new_reward", "wait_cost"}
+    assert cost["hours_excess_margin"] == 0.045
+    assert campaign.FORKED_ARMS["broad_free_own_hinge45_cost"] == "broad_free_own"
+
+def test_the_planner_baseline_freezes_train_and_validation_episodes(tmp_path) -> None:
+    from scripts.evaluation.canonical_harness import split_seeds
+
+    directory, names = _problems_dir(tmp_path)
+    destination = tmp_path / "suite"
+    campaign.prepare(destination, "named", "full", 1, bks_from=_bks(tmp_path, names), arms=["broad_free_own"],
+                     problems_dir=directory, num_envs=6)
+    manifest = campaign.read_manifest(destination)
+    runs = tmp_path / "bank"
+    for name in names:
+        planner = "lh_plan" if campaign.is_static(str(directory / f"{name}.yaml")) else "rolling_request"
+        (runs / name / "runs").mkdir(parents=True)
+        for split in ("train", "validation"):
+            seeds = split_seeds(split, int(manifest["seeds"][split]))
+            rows = [{"seed": seed, "method": planner, "hours": 10.0 + i, "served": 1, "extra": 0} for i, seed in enumerate(seeds)]
+            (runs / name / "runs" / f"{planner}__{split}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    campaign.write_planner_baseline(destination, runs)
+    for name in names:
+        validation = json.loads((destination / "bks" / name / campaign.PLANNER_VALIDATION).read_text())
+        assert [row["seed"] for row in validation] == split_seeds("validation", int(manifest["seeds"]["validation"]))
+        assert "extra" not in validation[0]
+        assert (destination / "bks" / name / campaign.PLANNER_EPISODES).exists()
+    with pytest.raises(FileExistsError):
+        campaign.write_planner_baseline(destination, runs)
+    # A validation seed missing from the bank is refused.
+    other = tmp_path / "other"
+    campaign.prepare(other, "named", "full", 1, bks_from=_bks(tmp_path / "x", names), arms=["broad_free_own"],
+                     problems_dir=directory, num_envs=6)
+    first = names[0]
+    planner = "lh_plan" if campaign.is_static(str(directory / f"{first}.yaml")) else "rolling_request"
+    path = runs / first / "runs" / f"{planner}__validation.jsonl"
+    path.write_text("\n".join(path.read_text().splitlines()[1:]) + "\n")
+    with pytest.raises(SystemExit, match="validation seeds"):
+        campaign.write_planner_baseline(other, runs)

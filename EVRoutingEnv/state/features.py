@@ -465,7 +465,8 @@ def _truck_history(env, truck) -> list[float]:
     event_time = None if event is None else event.time
     if data.get("reason") == "wait_complete" and public_wake_enabled():
         event_time = env.request_engine.public_wake(
-            float(data["start"]), env.extensions.requests.wait_hours, float(env.global_clock), float(event.time),
+            float(data["start"]), float(data.get("hours", env.extensions.requests.wait_hours)),
+            float(env.global_clock), float(event.time),
         )
     arrival_time = truck.route_arrival_time
     if (

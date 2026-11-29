@@ -37,7 +37,7 @@ what the rows carry and not in their width.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -75,6 +75,9 @@ _REFERENCE_CHARGERS = 500.0
 _UNREACHABLE = 2.0
 
 _KINDS = tuple(ActionKind)
+# The one-hot of an action's kind: a long wait (amendment 61) is a wait, plus the flag column that
+# ``ObservationSpec.long_wait_hours`` appends, so every view without it keeps its width.
+_ONE_HOT_KINDS = tuple(kind for kind in ActionKind if kind is not ActionKind.WAIT_LONG)
 _TASK_STATUSES = tuple(TaskStatus)
 _REQUEST_KINDS = tuple(RequestKind)
 _REQUEST_STATUSES = tuple(RequestStatus)
@@ -119,7 +122,7 @@ CHARGER_FEATURE_NAMES = (
     "detour_hours", "feasible_target", "at_active_truck",
 )
 ACTION_FEATURE_NAMES = (
-    *(f"kind_{kind}" for kind in _KINDS),
+    *(f"kind_{kind}" for kind in _ONE_HOT_KINDS),
     "charge_value", "demand_fraction", "required_energy_fraction",
     "leg_hours", "leg_reachable", "target_depot_hours", "target_pending_min_hours",
     "target_pending_mean_hours", "insertion_detour_hours", "target_is_depot",
@@ -195,12 +198,20 @@ class ObservationSpec:
     fleet_assignment: bool = False
     plan_conditioned: bool = False
     charge_plan: bool = False
+    # Above 0, the simulator also offers a wait of up to this many hours (WAIT_LONG, amendment 61) and the
+    # action rows gain the column ``kind_wait_long``.
+    long_wait_hours: float = 0.0
 
     def __post_init__(self) -> None:
         if isinstance(self.charger_budget, bool) or not isinstance(self.charger_budget, int) or self.charger_budget < 1:
             raise ValueError("charger_budget must be a positive integer")
+        if not math.isfinite(float(self.long_wait_hours)) or float(self.long_wait_hours) < 0.0:
+            raise ValueError("long_wait_hours must be finite and nonnegative")
         if self.charge_plan and not self.plan_conditioned:
             raise ValueError("charge_plan needs plan_conditioned")
+
+
+LONG_WAIT_FEATURE_NAMES = ("kind_wait_long",)
 
 
 def feature_dims(spec: ObservationSpec | None = None) -> dict[str, int]:
@@ -212,6 +223,8 @@ def feature_dims(spec: ObservationSpec | None = None) -> dict[str, int]:
     if spec is not None and spec.charge_plan:
         for key, names in CHARGE_PLAN_FEATURE_NAMES.items():
             dims[key] += len(names)
+    if spec is not None and spec.long_wait_hours > 0:
+        dims["action"] += len(LONG_WAIT_FEATURE_NAMES)
     return dims
 
 
@@ -263,6 +276,8 @@ class GeneralistEnv(EventDrivenTruckEnv):
         from algo.generalist_plans import problem_name
 
         self.observation_spec = spec or ObservationSpec()
+        # Read by the simulator while it sizes the action space (amendment 61).
+        self.long_wait_hours = float(self.observation_spec.long_wait_hours)
         # The suite problem names the plan cache (static problems); the config
         # file of a campaign problem is ``<problem>.yaml``.
         self.problem_name = problem or problem_name(config)
@@ -305,6 +320,40 @@ class GeneralistEnv(EventDrivenTruckEnv):
         if self._plan_withheld or self._plan_provider is None:
             return None
         return self._plan_provider.action(self)
+
+
+def imitation_view(observation: GraphObservation, spec: ObservationSpec) -> GraphObservation:
+    """A labelled state as the imitation term of a long-wait policy scores it (amendment 61).
+
+    The teacher has no long wait, so the long-wait candidate (the simulator appends it last, so it is the
+    last row) is left out of the choice, and a state stored in the view without the long-wait column gets
+    that column at zero. Every other candidate keeps its position, and so do the labels. Without
+    ``spec.long_wait_hours`` the state is returned as it is.
+    """
+    if spec.long_wait_hours <= 0:
+        return observation
+    width = feature_dims(spec)["action"]
+    actions = observation.actions
+    extra = len(LONG_WAIT_FEATURE_NAMES)
+    if actions.shape[1] == width - extra:
+        pad = np.zeros((actions.shape[0], extra), dtype=actions.dtype)
+        return replace(observation, actions=np.concatenate([actions, pad], axis=1))
+    if actions.shape[1] != width:
+        raise ValueError(f"an imitation state has {actions.shape[1]} action columns, not {width} or {width - extra}")
+    keep = actions[:, width - 1] < 0.5
+    if keep.all():
+        return observation
+    kept = int(keep.sum())
+    if kept == 0 or not keep[:kept].all():
+        raise ValueError("the long-wait candidate is not the last row of the state")
+    return replace(
+        observation,
+        actions=actions[:kept],
+        action_index=observation.action_index[:kept],
+        action_task=observation.action_task[:kept],
+        action_charger=observation.action_charger[:kept],
+        plan_position=observation.plan_position if observation.plan_position < kept else -1,
+    )
 
 
 def build_observation(env, spec: ObservationSpec, features=None) -> GraphObservation:
@@ -478,6 +527,9 @@ def build_observation(env, spec: ObservationSpec, features=None) -> GraphObserva
             charge = _charge_plan_blocks(moves, positions, candidate_kinds)
             actions = np.concatenate([actions, charge["action"]], axis=1)
             context = np.concatenate([context, charge["context"]])
+    if spec.long_wait_hours > 0:
+        flag = np.asarray([[float(kind is ActionKind.WAIT_LONG)] for kind in candidate_kinds], dtype=np.float32)
+        actions = np.concatenate([actions, flag.reshape(-1, 1)], axis=1)
     plan_position = -1
     if plan_target is not None:
         rows = [row for row, action in enumerate(positions) if int(action) == int(plan_target)]
@@ -698,7 +750,7 @@ def _action_row(row, kind, horizon, battery, payload, to_depot, task_assignment,
     else:
         assignment = [0.0] * 5
     return [
-        *_one_hot(_KINDS.index(kind), len(_KINDS)),
+        *_one_hot(_ONE_HOT_KINDS.index(ActionKind.WAIT if kind is ActionKind.WAIT_LONG else kind), len(_ONE_HOT_KINDS)),
         row[_A["charge_value"]],
         row[_A["customer_demand"]] / payload,
         required / battery if required >= 0 else -1.0,

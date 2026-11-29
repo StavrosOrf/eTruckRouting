@@ -22,6 +22,8 @@ class ActionKind(StrEnum):
     REST_DAILY = "rest_daily"
     WAIT = "wait"
     END_SHIFT = "end_shift"
+    # A wait of ``long_wait_hours`` (amendment 61), offered only to an environment that sets it.
+    WAIT_LONG = "wait_long"
 
 
 class FeasibilityReason(StrEnum):
@@ -874,7 +876,7 @@ def evaluate_request_slot(env: Any, truck: Any, slot: int) -> FeasibilityResult:
 
 
 def evaluate_extra_action(env: Any, truck: Any, kind: ActionKind) -> FeasibilityResult:
-    """Feasibility of the appended QUEUE, REST_*, WAIT and END_SHIFT actions."""
+    """Feasibility of the appended QUEUE, REST_*, WAIT, WAIT_LONG and END_SHIFT actions."""
     from EVRoutingEnv.models.core.hours_of_service import TOLERANCE
 
     node = int(truck.current_node)
@@ -902,7 +904,7 @@ def evaluate_extra_action(env: Any, truck: Any, kind: ActionKind) -> Feasibility
             return FeasibilityResult.reject(FeasibilityReason.REST_NOT_REQUIRED, kind, target_node=node)
         return FeasibilityResult.allow(kind, target_node=node)
     engine = env.request_engine
-    if kind is ActionKind.WAIT:
+    if kind in (ActionKind.WAIT, ActionKind.WAIT_LONG):
         if not engine.future_information_possible(float(env.global_clock)):
             return FeasibilityResult.reject(FeasibilityReason.NO_FUTURE_RELEASE, kind, target_node=node)
         return FeasibilityResult.allow(kind, target_node=node)

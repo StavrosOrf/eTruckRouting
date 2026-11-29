@@ -966,7 +966,8 @@ def _pending_event(env, truck_id: int):
     if event is not None and event.data.get("reason") == "wait_complete" and public_wake_enabled():
         event = copy.copy(event)
         event.time = env.request_engine.public_wake(
-            float(event.data["start"]), env.extensions.requests.wait_hours, float(env.global_clock), float(event.time),
+            float(event.data["start"]), float(event.data.get("hours", env.extensions.requests.wait_hours)),
+            float(env.global_clock), float(event.time),
         )
     return event
 

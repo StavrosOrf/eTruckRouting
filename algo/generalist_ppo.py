@@ -46,7 +46,7 @@ import shutil
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +79,8 @@ from algo.generalist_observation import (
     ObservationSpec,
     budget_chunks,
     collate,
+    feature_dims,
+    imitation_view,
     node_counts,
     padded_pairs,
 )
@@ -288,8 +290,8 @@ def build_teacher(name: str, env) -> Callable:
 # ---------------------------------------------------------------------------
 
 
-def tally(info: dict, dynamic: bool) -> tuple[float, float, float, float]:
-    """Running (operating hours, on-time services, late services, lost requests)."""
+def tally(info: dict, dynamic: bool, waits: int = 0) -> tuple[float, float, float, float, float]:
+    """Running (operating hours, on-time services, late services, lost requests, wait decisions)."""
     hours = float(info["operational_metrics"]["total_operating_time"])
     if dynamic:
         requests = info["request_metrics"]
@@ -298,8 +300,9 @@ def tally(info: dict, dynamic: bool) -> tuple[float, float, float, float]:
             float(requests["requests_served_on_time"]),
             float(requests["requests_served_late"]),
             float(requests["requests_lost"]),
+            float(waits),
         )
-    return hours, float(info["operational_metrics"]["customers_served"]), 0.0, 0.0
+    return hours, float(info["operational_metrics"]["customers_served"]), 0.0, 0.0, float(waits)
 
 
 def episode_summary(env) -> dict:
@@ -317,6 +320,7 @@ def episode_summary(env) -> dict:
         "charging_sessions": int(metrics["charging_sessions"]),
         "completed_fraction": float(metrics["completed_fraction"]),
         "steps": int(env.episode_steps),
+        "waits": int(getattr(env, "wait_decisions", 0)),
     }
     if dynamic:
         requests = env.request_engine.metrics(env.global_clock)
@@ -340,17 +344,24 @@ def episode_summary(env) -> dict:
 
 @dataclass(frozen=True)
 class ReferenceScale:
-    """Per-episode units of the reward: reference hours and reference tasks."""
+    """Per-episode units of the reward: reference hours and reference tasks.
+
+    ``gate_hours`` is the default planner's fleet hours on the same seed, the reference of the gate's hours
+    rule (amendment 54), read only by :attr:`SuiteReward.hours_excess_penalty`.
+    """
 
     hours: float
     tasks: float
+    gate_hours: float | None = None
 
 
 class ReferenceTable:
     """Reference-policy outcomes per (problem, seed), from the references stage."""
 
-    def __init__(self, rows: dict[str, dict[int, dict]]):
+    def __init__(self, rows: dict[str, dict[int, dict]], gate_hours: dict[str, dict[int, float]] | None = None):
         self.rows = {problem: {int(seed): row for seed, row in values.items()} for problem, values in rows.items()}
+        self.gate_hours = {problem: {int(seed): float(hours) for seed, hours in values.items()}
+                           for problem, values in (gate_hours or {}).items()}
         self.medians = {}
         for problem, values in self.rows.items():
             if values:
@@ -360,10 +371,12 @@ class ReferenceTable:
                 )
 
     @classmethod
-    def load(cls, directory: str | Path, problems: Sequence[SuiteProblem]) -> ReferenceTable:
+    def load(cls, directory: str | Path, problems: Sequence[SuiteProblem],
+             gate_hours_from: str | Path | None = None) -> ReferenceTable:
         """``<directory>/<problem>.json`` (merged references), or else a
         ``<directory>/<problem>/`` folder of expert outcomes (the BKS layout:
-        ``train_demonstrations.json`` and ``validation.json``)."""
+        ``train_demonstrations.json`` and ``validation.json``). With ``gate_hours_from``, each seed's
+        scale also carries the default planner's hours (:func:`load_gate_hours`)."""
         import json
 
         rows = {}
@@ -376,16 +389,48 @@ class ReferenceTable:
                 rows[problem.name] = expert_reference_rows(folder)
             else:
                 rows[problem.name] = {}
-        return cls(rows)
+        return cls(rows, load_gate_hours(gate_hours_from, problems) if gate_hours_from else None)
 
     def scale(self, problem: str, seed: int, mode: str) -> tuple[ReferenceScale, bool]:
         """The episode's units, and whether the problem median stood in."""
         if problem not in self.medians:
             raise KeyError(f"no reference outcomes for problem {problem!r}")
         row = self.rows[problem].get(int(seed))
+        gate = self.gate_hours.get(problem, {}).get(int(seed))  # per seed whatever the mode: the gate is paired
         if mode == "problem" or row is None:
-            return self.medians[problem], mode == "scenario"
-        return ReferenceScale(hours=max(float(row["hours"]), 1e-6), tasks=_reference_tasks(row)), False
+            return replace(self.medians[problem], gate_hours=gate), mode == "scenario"
+        return ReferenceScale(hours=max(float(row["hours"]), 1e-6), tasks=_reference_tasks(row), gate_hours=gate), False
+
+
+GATE_HOURS_FILES = ("planner_train.json", "planner_validation.json")
+
+
+def load_gate_hours(directory: str | Path, problems: Sequence[SuiteProblem]) -> dict[str, dict[int, float]]:
+    """Per problem and seed, the default planner's fleet hours: ``<directory>/<problem>/planner_train.json``
+    and ``planner_validation.json`` (written by the campaign's ``planner-baseline``). Missing files give no
+    seeds; the trainer checks the coverage it needs."""
+    import json
+
+    table: dict[str, dict[int, float]] = {}
+    for problem in problems:
+        hours = {}
+        for name in GATE_HOURS_FILES:
+            path = Path(directory) / problem.name / name
+            if path.exists():
+                for row in json.loads(path.read_text()):
+                    hours[int(row["seed"])] = max(float(row["hours"]), 1e-6)
+        table[problem.name] = hours
+    return table
+
+
+def _problem_key(problem: dict) -> tuple:
+    """A suite problem as a checkpoint compares it: name, teacher and the sha256 of its configuration's bytes
+    (the path itself when the file cannot be read)."""
+    import hashlib
+
+    config = Path(problem["config"])
+    digest = hashlib.sha256(config.read_bytes()).hexdigest() if config.is_file() else str(problem["config"])
+    return problem["name"], problem.get("teacher", "auto"), digest
 
 
 def _reference_tasks(row: dict) -> float:
@@ -401,10 +446,15 @@ def _reference_tasks(row: dict) -> float:
 class SuiteReward:
     """Reference-normalized training signal shared by every problem.
 
-    Per step: ``-dhours / H_ref + (w_s dserved - w_late dlate - w_lost dlost) / N_ref``.
-    At the end: ``+1`` (so the hour terms sum to ``(H_ref - H) / H_ref``, plan
+    Per step: ``-w_h dhours / H_ref + (w_s dserved - w_late dlate - w_lost dlost) / N_ref``.
+    At the end: ``+w_h`` (so the hour terms sum to ``w_h (H_ref - H) / H_ref``, plan
     4.3), a failure penalty, and for static problems a success bonus or an
     incompletion penalty; requests still unserved at the horizon count as lost.
+    With ``hours_excess_penalty`` L > 0 the end also takes off ``L max(0, H / H_gate - 1 - m)``, where
+    ``H_gate`` is the default planner's hours on the same seed (``ReferenceScale.gate_hours``) and m the
+    ``hours_excess_margin``: the gate's hours rule as a hinge (amendment 56).
+    With ``wait_cost`` c > 0 each WAIT or WAIT_LONG decision costs ``c / N_ref`` (amendment 61; c = 0.01 is
+    1/200 of an on-time service); a summary without ``waits`` (the planner's stored episodes) counts none.
     The undiscounted return equals :meth:`score` of the episode's summary.
     """
 
@@ -415,6 +465,10 @@ class SuiteReward:
     success_bonus: float = 1.0
     failure_penalty: float = 2.0
     incompletion_penalty: float = 2.0
+    hours_weight: float = 1.0
+    hours_excess_penalty: float = 0.0
+    hours_excess_margin: float = 0.0
+    wait_cost: float = 0.0
 
     def __post_init__(self) -> None:
         if self.reference not in ("problem", "scenario"):
@@ -422,15 +476,23 @@ class SuiteReward:
         weights = [value for name, value in asdict(self).items() if name != "reference"]
         if any(not math.isfinite(value) or value < 0 for value in weights):
             raise ValueError("reward weights must be finite and nonnegative")
+        if self.hours_excess_margin >= 1.0:
+            raise ValueError("hours_excess_margin must be below 1")
 
     def step(self, before, after, scale: ReferenceScale) -> float:
-        hours, served, late, lost = (now - then for now, then in zip(after, before, strict=True))
-        return -hours / scale.hours + (
-            self.service_weight * served - self.late_weight * late - self.lost_weight * lost
+        hours, served, late, lost, *rest = (now - then for now, then in zip(after, before, strict=True))
+        waits = rest[0] if rest else 0.0
+        return -self.hours_weight * hours / scale.hours + (
+            self.service_weight * served - self.late_weight * late - self.lost_weight * lost - self.wait_cost * waits
         ) / scale.tasks
 
     def terminal(self, summary: dict, scale: ReferenceScale) -> float:
-        value = 1.0
+        value = self.hours_weight
+        if self.hours_excess_penalty > 0:
+            if scale.gate_hours is None:
+                raise ValueError("hours_excess_penalty needs the planner's hours on every seed (ReferenceScale.gate_hours)")
+            excess = float(summary["hours"]) / scale.gate_hours - 1.0 - self.hours_excess_margin
+            value -= self.hours_excess_penalty * max(0.0, excess)
         if summary["failed"]:
             value -= self.failure_penalty
         if summary["dynamic"]:
@@ -442,8 +504,8 @@ class SuiteReward:
         return value
 
     def score(self, summary: dict, scale: ReferenceScale) -> float:
-        final = (summary["hours"], summary["served"], summary["late"], summary["lost"])
-        return self.step((0.0, 0.0, 0.0, 0.0), final, scale) + self.terminal(summary, scale)
+        final = (summary["hours"], summary["served"], summary["late"], summary["lost"], summary.get("waits", 0))
+        return self.step((0.0, 0.0, 0.0, 0.0, 0.0), final, scale) + self.terminal(summary, scale)
 
 
 def planner_baseline(
@@ -513,7 +575,7 @@ class _SuiteSlots:
         self.fallbacks += int(fallback)
         # Hours spent before the first decision count too, so the return equals
         # SuiteReward.score of the finished episode exactly.
-        self.current[index] = (seed, scale, (0.0, 0.0, 0.0, 0.0))
+        self.current[index] = (seed, scale, (0.0, 0.0, 0.0, 0.0, 0.0))
         return observation
 
     def reset(self) -> list[GraphObservation | None]:
@@ -528,7 +590,7 @@ class _SuiteSlots:
             env = self.envs[index]
             seed, scale, before = self.current[index]
             observation, _, terminated, truncated, info = env.step(int(action))
-            after = tally(info, env.dynamic_requests)
+            after = tally(info, env.dynamic_requests, env.wait_decisions)
             reward = self.reward.step(before, after, scale)
             done = bool(terminated or truncated)
             record = None
@@ -862,6 +924,8 @@ class GeneralistPPO:
         self.config = ppo_config
         self.problems = list(problems)
         self.reward = reward
+        self.reward_changed_on_resume: dict | None = None  # set by load_training when a fork changed the reward
+        self.long_wait_added_on_resume = False  # set by load_training when a fork added the long wait
         self.device = torch.device(device)
         self.imitation = imitation
         torch.manual_seed(ppo_config.seed)
@@ -1289,9 +1353,13 @@ class GeneralistPPO:
         """
         target = torch.as_tensor(np.asarray(labels), dtype=torch.long, device=self.device)
 
+        spec = self.policy_config.observation_spec
+
         def run(chunk):
             at = torch.as_tensor(chunk, device=self.device)
-            logits = self.policy(collate([observations[int(position)] for position in chunk], self.device)).logits
+            # A long-wait policy is taught the teacher's choice without its long wait (amendment 61).
+            states = [imitation_view(observations[int(position)], spec) for position in chunk]
+            logits = self.policy(collate(states, self.device)).logits
             loss = F.cross_entropy(logits, target[at], reduction="sum")
             sums = {"loss": float(loss.item()), "correct": float((logits.argmax(dim=-1) == target[at]).sum().item())}
             if scale is None:
@@ -1526,8 +1594,42 @@ class GeneralistPPO:
             "bc_rng": self._bc_rng.bit_generator.state,
         }
 
-    def load_training(self, path: str | Path, dagger_replay: list | None = None) -> dict:
+    def _widen_for_long_wait(self, state: dict, saved: GeneralistPolicyConfig) -> None:
+        """Give a checkpoint without the long wait the policy's ``kind_wait_long`` input (amendment 61).
+
+        The column is appended after the checkpoint's action features, so ``action_proj`` gains a zero
+        column there (every old candidate scores as before; a long wait starts tied with the wait it
+        flags), the action statistics a mean of 0 and a variance of 1, and Adam's moments zeros.
+        """
+        if saved.plan_default:
+            raise ValueError("a long wait is not added to a policy with a learned plan margin")
+        old = feature_dims(saved.observation_spec)["action"]
+        added = feature_dims(self.policy_config.observation_spec)["action"] - old
+        policy = state["policy"]
+        weight = policy["action_head.action_proj.weight"]
+        policy["action_head.action_proj.weight"] = torch.cat(
+            [weight[:, :old], weight.new_zeros(weight.shape[0], added), weight[:, old:]], dim=1)
+        for name, value in (("mean", 0.0), ("var", 1.0)):
+            key = f"encoder.normalizer.action_{name}"
+            policy[key] = torch.cat([policy[key], policy[key].new_full((added,), value)])
+        target = self.policy.action_head.action_proj.weight
+        flat = [parameter for group in self.optimizer.param_groups for parameter in group["params"]]
+        index = next(position for position, parameter in enumerate(flat) if parameter is target)
+        moments = state["optimizer"]["state"].get(index, {})
+        for key in ("exp_avg", "exp_avg_sq"):
+            if key in moments:
+                tensor = moments[key]
+                moments[key] = torch.cat(
+                    [tensor[:, :old], tensor.new_zeros(tensor.shape[0], added), tensor[:, old:]], dim=1)
+
+    def load_training(self, path: str | Path, dagger_replay: list | None = None, allow_reward_change: bool = False,
+                      allow_long_wait: bool = False) -> dict:
         """Restore a training checkpoint.
+
+        With ``allow_reward_change`` a checkpoint of update 0 (the state after the imitation stage) may carry
+        another reward than this trainer's: a forked run trains its own objective from the shared start
+        (``reward_changed_on_resume`` then holds the checkpoint's reward). Problems match by name, teacher and
+        the bytes of their configuration, so a copy of the configurations in another campaign folder matches.
 
         The DAgger set is rebuilt from its archive: pass ``dagger_replay``
         from :func:`~algo.generalist_imitation.replay_dagger_archive`, run
@@ -1537,11 +1639,30 @@ class GeneralistPPO:
         from algo.checkpoint_io import load_trusted_training
 
         state = load_trusted_training(path, map_location="cpu")
-        if state["policy_config"] != asdict(self.policy_config):
-            raise ValueError("checkpoint policy configuration differs")
-        if state["reward"] != asdict(self.reward):
-            raise ValueError("checkpoint reward differs")
-        if state["problems"] != [asdict(problem) for problem in self.problems]:
+        self.reward_changed_on_resume = None
+        self.long_wait_added_on_resume = False
+        # A checkpoint written before a policy field existed holds that field's default.
+        defaults = {item.name: item.default for item in fields(GeneralistPolicyConfig) if item.default is not MISSING}
+        saved_policy = {**defaults, **state["policy_config"]}
+        current_policy = asdict(self.policy_config)
+        if saved_policy != current_policy:
+            # With ``allow_long_wait`` a checkpoint of update 0 without the long wait may start a policy
+            # that has it, nothing else changed (amendment 61).
+            widened = {**saved_policy, "long_wait_hours": current_policy["long_wait_hours"]}
+            if not (allow_long_wait and int(state["completed_updates"]) == 0 and widened == current_policy
+                    and saved_policy["long_wait_hours"] == 0 and current_policy["long_wait_hours"] > 0):
+                raise ValueError("checkpoint policy configuration differs" + (
+                    " (a long wait is added at update 0 only, nothing else changed)" if allow_long_wait else ""))
+            self._widen_for_long_wait(state, GeneralistPolicyConfig(**saved_policy))
+            self.long_wait_added_on_resume = True
+        # A checkpoint written before a reward field existed holds that field's default.
+        saved_reward = {**{item.name: item.default for item in fields(SuiteReward)}, **state["reward"]}
+        if saved_reward != asdict(self.reward):
+            if not (allow_reward_change and int(state["completed_updates"]) == 0):
+                raise ValueError("checkpoint reward differs" + (" (a new reward is accepted at update 0 only)"
+                                                                 if allow_reward_change else ""))
+            self.reward_changed_on_resume = saved_reward
+        if [_problem_key(item) for item in state["problems"]] != [_problem_key(asdict(item)) for item in self.problems]:
             raise ValueError("checkpoint problem suite differs")
         for key in ("num_envs", "rollout_steps", "gamma", "gae_lambda", "schedule_timesteps"):
             if state["ppo_config"][key] != asdict(self.config)[key]:

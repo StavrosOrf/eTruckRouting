@@ -35,7 +35,7 @@ import os
 import shutil
 import signal
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
@@ -57,6 +57,7 @@ from algo.generalist_ppo import (
     evaluate_policy_suite,
     evaluation_envs,
     PAIR_BUDGET,
+    load_gate_hours,
     load_or_replay_store,
     planner_baseline,
     replay_demonstrations,
@@ -90,6 +91,22 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--success-bonus", type=float, default=1.0)
     parser.add_argument("--failure-penalty", type=float, default=2.0)
     parser.add_argument("--incompletion-penalty", type=float, default=2.0)
+    parser.add_argument("--hours-weight", type=float, default=1.0,
+                        help="Weight of the fleet-hours term (per step -w dH/H_ref, +w at the end).")
+    parser.add_argument("--hours-excess-penalty", type=float, default=0.0,
+                        help="At the end, minus this times max(0, H / H_planner - 1 - margin): the gate's hours rule "
+                             "as a hinge, against the default planner's hours on the same seed (amendment 56).")
+    parser.add_argument("--hours-excess-margin", type=float, default=0.0,
+                        help="With --hours-excess-penalty: the excess over the planner's hours left free.")
+    parser.add_argument("--hours-excess-reference", default=None,
+                        help="Directory of <problem>/planner_{train,validation}.json (the campaign's bks): the "
+                             "planner's hours per seed; needed by --hours-excess-penalty.")
+    parser.add_argument("--wait-cost", type=float, default=0.0,
+                        help="Each WAIT or WAIT_LONG decision costs this over N_ref (amendment 61; 0.01 is 1/200 of "
+                             "an on-time service).")
+    parser.add_argument("--long-wait-hours", type=float, default=0.0,
+                        help="Above 0, the simulator also offers a wait of up to this many hours (WAIT_LONG) and the "
+                             "action rows gain the column kind_wait_long (amendment 61).")
     parser.add_argument("--fleet-assignment", action="store_true", help="Plan 4.2 fleet-assignment features.")
     parser.add_argument("--plan-conditioned", action="store_true",
                         help="Design 4.4/9.5: the planner's route plan in the observation (algo/generalist_plans.py).")
@@ -225,6 +242,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--init-from", default=None, help="Policy directory with best.pt/best_config.json.")
     parser.add_argument("--init-prefix", default="best", help="Checkpoint of --init-from to start from (best, final, ckpt_<update>).")
     parser.add_argument("--resume", default=None, help="Trusted complete training checkpoint.")
+    parser.add_argument("--resume-with-new-reward", action="store_true",
+                        help="With --resume of an update-0 state (a fork): train this run's reward from there; "
+                             "update 0 is scored again under it and the restored validation history is dropped.")
+    parser.add_argument("--resume-with-long-wait", action="store_true",
+                        help="With --resume of an update-0 state without the long wait (a fork): add it "
+                             "(--long-wait-hours), its input column starting at zero weight.")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--rollout-workers", type=int, default=1)
@@ -406,6 +429,23 @@ def main(argv: list[str] | None = None) -> None:
         missing = [name for name in names if name not in reward_references.medians]
         if missing:
             raise SystemExit(f"no reward reference outcomes for {missing} in {arguments.reward_references}")
+    if arguments.resume_with_new_reward and not arguments.resume:
+        raise SystemExit("--resume-with-new-reward needs --resume")
+    if arguments.resume_with_long_wait and not (arguments.resume and arguments.long_wait_hours > 0):
+        raise SystemExit("--resume-with-long-wait needs --resume and --long-wait-hours")
+    if arguments.hours_excess_penalty > 0:
+        if not arguments.hours_excess_reference:
+            raise SystemExit("--hours-excess-penalty needs --hours-excess-reference")
+        reward_references.gate_hours = load_gate_hours(arguments.hours_excess_reference, problems)
+        train_needed = set(split_seeds("train", arguments.train_scenarios))
+        validation_needed = set(split_seeds("validation", arguments.validation_scenarios))
+        short = {problem.name: f"train {len(train_needed - set(reward_references.gate_hours[problem.name]))}, "
+                               f"validation {len(validation_needed - set(reward_references.gate_hours[problem.name]))}"
+                 for problem in problems
+                 if (problem.name in trained and train_needed - set(reward_references.gate_hours[problem.name]))
+                 or validation_needed - set(reward_references.gate_hours[problem.name])}
+        if short:
+            raise SystemExit(f"--hours-excess-reference lacks the planner's hours on seeds (missing counts): {short}")
     imitation = build_imitation_config(arguments)
     reward = SuiteReward(
         reference=arguments.reward_reference,
@@ -415,6 +455,10 @@ def main(argv: list[str] | None = None) -> None:
         success_bonus=arguments.success_bonus,
         failure_penalty=arguments.failure_penalty,
         incompletion_penalty=arguments.incompletion_penalty,
+        hours_weight=arguments.hours_weight,
+        hours_excess_penalty=arguments.hours_excess_penalty,
+        hours_excess_margin=arguments.hours_excess_margin,
+        wait_cost=arguments.wait_cost,
     )
     policy_config = GeneralistPolicyConfig(
         hidden_dim=arguments.hidden_dim,
@@ -428,6 +472,7 @@ def main(argv: list[str] | None = None) -> None:
         critic_heads=arguments.critic_heads,
         plan_default=arguments.plan_default,
         plan_margin_init=arguments.plan_margin_init if arguments.plan_default else 4.0,
+        long_wait_hours=arguments.long_wait_hours,
     )
     ppo_config = PPOConfig(
         gate_learning_rate=arguments.gate_learning_rate,
@@ -468,15 +513,18 @@ def main(argv: list[str] | None = None) -> None:
             max_decisions=arguments.bc_max_decisions_per_problem,
         )
         replay_started = time.perf_counter()
+        # The teacher never waits long: its demonstrations are replayed in the view without the long wait
+        # (the same store) and widened when the imitation term scores them (amendment 61).
+        demonstration_spec = replace(policy_config.observation_spec, long_wait_hours=0.0)
         if arguments.demonstration_store:
             demonstrations = load_or_replay_store(
-                arguments.demonstration_store, training_problems, policy_config.observation_spec, episodes,
+                arguments.demonstration_store, training_problems, demonstration_spec, episodes,
                 workers=arguments.rollout_workers,
             )
             where = f" (store {demonstrations[0].directory})"
         else:
             demonstrations = replay_demonstrations(
-                training_problems, policy_config.observation_spec, episodes, workers=arguments.rollout_workers,
+                training_problems, demonstration_spec, episodes, workers=arguments.rollout_workers,
             )
             where = " (in memory)"
         print(f"behaviour cloning on {demonstrations[2]['kept']}/{demonstrations[2]['steps']} demonstrated decisions; "
@@ -553,10 +601,25 @@ def main(argv: list[str] | None = None) -> None:
     validation_history: list[dict] = []
     pretrain_validation: list[dict] = []  # the rounds of the imitation stage before PPO (score_validation)
     best_score = float("-inf")
+    rescore_update0 = False
     if arguments.resume:
-        restored = trainer.load_training(arguments.resume, dagger_replay=dagger_replay)
+        restored = trainer.load_training(arguments.resume, dagger_replay=dagger_replay,
+                                         allow_reward_change=arguments.resume_with_new_reward,
+                                         allow_long_wait=arguments.resume_with_long_wait)
         validation_history = restored.get("validation_history", [])
         best_score = float(restored.get("best_score", best_score))
+        if trainer.reward_changed_on_resume is not None or trainer.long_wait_added_on_resume:
+            # A fork with its own objective or actions: the restored scores are another policy's or reward's.
+            validation_history, best_score, rescore_update0 = [], float("-inf"), True
+            if trainer.reward_changed_on_resume is not None:
+                run_record["forked_reward_from"] = trainer.reward_changed_on_resume
+                print(f"forked with a new reward (was {trainer.reward_changed_on_resume}); update 0 is scored again",
+                      flush=True)
+            if trainer.long_wait_added_on_resume:
+                run_record["forked_long_wait_hours"] = policy_config.long_wait_hours
+                print(f"forked with a long wait of {policy_config.long_wait_hours} h; update 0 is scored again",
+                      flush=True)
+            (destination / "run_config.json").write_text(json.dumps(run_record, indent=2, default=str))
         print(f"resumed {trainer.total_steps} transitions", flush=True)
     started = time.perf_counter()
     stop_requested = False
@@ -715,6 +778,9 @@ def main(argv: list[str] | None = None) -> None:
             shutil.copy2(destination / "training.pt", destination / UPDATE0_CHECKPOINT)
         elif arguments.init_from and not arguments.resume:
             score_validation(0)  # the warm start, the baseline of the run
+            checkpoint()
+        elif rescore_update0:
+            score_validation(0)  # the shared start, in this run's units
             checkpoint()
         window.update(steps=trainer.total_steps, time=time.perf_counter())
         trainer.learn(progress)

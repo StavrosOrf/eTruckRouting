@@ -200,6 +200,7 @@ PLAN_MARGIN = [
     "--critic-warmup-updates", "3", "--deviation-penalty", "0.001", "--planner-baseline", BKS_DIR,
 ]
 PLANNER_EPISODES = "planner_train.json"  # in <campaign>/bks/<problem>/, written by ``planner-baseline``
+PLANNER_VALIDATION = "planner_validation.json"  # the same on the validation seeds (the hours hinge's reference)
 # suite_v8 (user decision 2026-11-21, pre-registration suite_v6 amendment 44): a policy that never reads the
 # planner, so that its computation at decision time is the network's alone. Every policy near the planner's score
 # so far read the planner's plan; the planner-free arms of P2/P3 (0.24 from the gate at 8M steps) cloned 256
@@ -274,6 +275,30 @@ FREE_OWN = with_values(FREE, {
     "--dagger-pretrain-episodes-by": None,
     "--dagger-envs-per-problem": ["4"], "--dagger-max-states": ["150000"],
 })
+# The hours-aware objective of amendment 56: broad_free_own's state after the imitation stage, then PPO with fleet
+# hours charged. The hinge takes L max(0, H / H_planner - 1 - m) off every episode's end, against the default
+# planner's hours on the same seed (the gate's hours rule, amendment 54); the linear arm weights the hours term by w.
+# L, m and w are the offline calibration's choices (agent/pilots/planner_free/hours_objective_calibration.py: the
+# first setting under which every gate-passing planner point ranks above every failing method on the three trained
+# drayage problems). Both runs are forked (FORKED_ARMS) and re-score update 0 under their own reward.
+HOURS_HINGE = [
+    "--hours-excess-penalty", "8", "--hours-excess-margin", "0.03", "--hours-excess-reference", BKS_DIR,
+    "--resume-with-new-reward",
+]
+HOURS_WEIGHT = ["--hours-weight", "8", "--resume-with-new-reward"]
+# Amendment 61 (user decision 2026-11-24): the hinge's extra decisions were half-hour waits re-decided on the timer.
+# These arms also offer a wait of up to 2 h (WAIT_LONG; the planner's actions are unchanged), added to the update-0
+# state with its input column at zero weight, and charge each wait decision 1/200 of an on-time service (the training
+# is undiscounted, so without it one long wait and four short ones would earn the same). Two hinge margins: 0.03 as in
+# amendment 56, and 0.045 against the shortfall the 3 % margin left on ca_drayage_combined_t16.
+LONG_WAIT = ["--long-wait-hours", "2", "--wait-cost", "0.01", "--resume-with-long-wait"]
+HOURS_HINGE_45 = [
+    "--hours-excess-penalty", "8", "--hours-excess-margin", "0.045", "--hours-excess-reference", BKS_DIR,
+    "--resume-with-new-reward",
+]
+# Amendment 63 (user decision 2026-11-26): the control of the 4.5 % arm without the long wait, the same wait cost
+# (the greedy policy never took the long wait, so the gain may come from the cost and the margin alone).
+WAIT_COST = ["--wait-cost", "0.01"]
 RECIPES = {
     "base": [],
     "fleet": ["--fleet-assignment"],
@@ -353,6 +378,13 @@ RECIPES = {
     "broad_free": [*FREE],
     "broad_free_wide": [*FREE, "--hidden-dim", "192", "--encoder-layers", "4"],
     "broad_free_own": [*FREE_OWN],
+    # suite_v10: the hours-aware objective from broad_free_own's imitation stage (amendment 56).
+    "broad_free_own_hinge": [*FREE_OWN, *HOURS_HINGE],
+    "broad_free_own_hweight": [*FREE_OWN, *HOURS_WEIGHT],
+    # suite_v10: the hinge with the long wait and the wait cost (amendment 61).
+    "broad_free_own_hinge_wait": [*FREE_OWN, *HOURS_HINGE, *LONG_WAIT],
+    "broad_free_own_hinge45_wait": [*FREE_OWN, *HOURS_HINGE_45, *LONG_WAIT],
+    "broad_free_own_hinge45_cost": [*FREE_OWN, *HOURS_HINGE_45, *WAIT_COST],
 }
 SCREEN = ("base", "fleet", "paired", "full", "full_bks", "full_bks_retained", "full_dagger")
 STATIC = tuple(name for name in PROBLEMS if name not in DYNAMIC)
@@ -625,36 +657,40 @@ PLANNER_FIELDS = (
 
 
 def write_planner_baseline(destination: Path, runs_from: Path) -> None:
-    """Freeze the planner's own episodes on the campaign's train seeds into ``<campaign>/bks``.
+    """Freeze the planner's own episodes on the campaign's train and validation seeds into ``<campaign>/bks``.
 
-    ``<runs_from>/<problem>/runs/<planner>__train.jsonl`` holds one stored episode per train seed of the
+    ``<runs_from>/<problem>/runs/<planner>__<split>.jsonl`` holds one stored episode per seed of the
     planner each policy reads (the rolling planner on request problems, the long-haul plan elsewhere).
-    Their outcomes become ``<campaign>/bks/<problem>/planner_train.json``, which ``--planner-baseline``
-    scores and takes off every training return. Every train seed of the manifest must be there.
+    The train outcomes become ``<campaign>/bks/<problem>/planner_train.json``, which ``--planner-baseline``
+    scores and takes off every training return; the validation outcomes ``planner_validation.json``, whose
+    hours (with the train ones) are the reference of ``--hours-excess-penalty``. Every seed of the manifest
+    must be there.
     """
     from scripts.evaluation.canonical_harness import split_seeds
 
     manifest = read_manifest(destination)
-    seeds = split_seeds("train", int(manifest["seeds"]["train"]))
+    splits = (("train", PLANNER_EPISODES), ("validation", PLANNER_VALIDATION))
     for row in read_problems(manifest):
         name = row["name"]
         planner = "lh_plan" if is_static(row["config"]) else "rolling_request"
-        source = runs_from / name / "runs" / f"{planner}__train.jsonl"
-        if not source.is_file():
-            raise SystemExit(f"no stored planner episodes: {source}")
-        episodes = {}
-        for line in source.read_text().splitlines():
-            if line.strip():
-                episode = json.loads(line)
-                episodes[int(episode["seed"])] = {key: episode[key] for key in PLANNER_FIELDS if key in episode}
-        missing = [seed for seed in seeds if seed not in episodes]
-        if missing:
-            raise SystemExit(f"{source} lacks {len(missing)} of the {len(seeds)} train seeds (first: {missing[:5]})")
-        target = destination / "bks" / name / PLANNER_EPISODES
-        if target.exists():
-            raise FileExistsError(f"already frozen: {target}")
-        write_json(target, [episodes[seed] for seed in seeds])
-        print(f"{name}: {len(seeds)} {planner} episodes -> {target}", flush=True)
+        for split, filename in splits:
+            seeds = split_seeds(split, int(manifest["seeds"][split]))
+            source = runs_from / name / "runs" / f"{planner}__{split}.jsonl"
+            if not source.is_file():
+                raise SystemExit(f"no stored planner episodes: {source}")
+            episodes = {}
+            for line in source.read_text().splitlines():
+                if line.strip():
+                    episode = json.loads(line)
+                    episodes[int(episode["seed"])] = {key: episode[key] for key in PLANNER_FIELDS if key in episode}
+            missing = [seed for seed in seeds if seed not in episodes]
+            if missing:
+                raise SystemExit(f"{source} lacks {len(missing)} of the {len(seeds)} {split} seeds (first: {missing[:5]})")
+            target = destination / "bks" / name / filename
+            if target.exists():
+                raise FileExistsError(f"already frozen: {target}")
+            write_json(target, [episodes[seed] for seed in seeds])
+            print(f"{name}: {len(seeds)} {planner} {split} episodes -> {target}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -827,7 +863,12 @@ FORK_FILES = {
 FORK_BEST = {"ckpt_0.pt": "best.pt", "ckpt_0_config.json": "best_config.json"}  # the best checkpoint at update 0
 # Arms whose runs never clone on their own: each is forked from the same-seed run of the arm named here, and
 # ``submit`` leaves a run of such an arm out until ``fork`` has given it its training.pt.
-FORKED_ARMS = {"broad_clone_anchor_imitation": "broad_clone_anchor"}
+FORKED_ARMS = {
+    "broad_clone_anchor_imitation": "broad_clone_anchor",
+    "broad_free_own_hinge": "broad_free_own", "broad_free_own_hweight": "broad_free_own",
+    "broad_free_own_hinge_wait": "broad_free_own", "broad_free_own_hinge45_wait": "broad_free_own",
+    "broad_free_own_hinge45_cost": "broad_free_own",
+}
 
 
 def awaiting_fork(destination: Path, run: dict) -> bool:

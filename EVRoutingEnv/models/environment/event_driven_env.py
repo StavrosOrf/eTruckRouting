@@ -580,6 +580,7 @@ class EventDrivenTruckEnv(gym.Env):
         self._episode_ended = False
         self._episode_end_flags = (False, False)
         self.episode_steps = 0  # Track number of steps in current episode
+        self.wait_decisions = 0
         self.waiting_start_times = {}  # Track when trucks enter waiting_to_charge state
         self.waiting_penalty_buffer = 0.0  # Buffer for waiting penalty to apply on next step
         self.scenario_seed: int | None = None
@@ -656,6 +657,7 @@ class EventDrivenTruckEnv(gym.Env):
         self._episode_ended = False
         self._episode_end_flags = (False, False)
         self.episode_steps = 0  # Reset step counter
+        self.wait_decisions = 0  # WAIT and WAIT_LONG actions executed this episode
         self.waiting_start_times = {}  # Reset waiting time tracking
         self.waiting_penalty_buffer = 0.0  # Reset waiting penalty buffer
         self.truck_ready_times = {}  # Reset truck ready time tracking
@@ -792,6 +794,10 @@ class EventDrivenTruckEnv(gym.Env):
             kinds.extend((ActionKind.REST_BREAK, ActionKind.REST_DAILY))
         if self.dynamic_requests:
             kinds.extend((ActionKind.WAIT, ActionKind.END_SHIFT))
+            # A second, longer wait only where a subclass asks for it (amendment 61): appended last, so
+            # every other action keeps its index and a planner that never picks it plays as before.
+            if float(getattr(self, "long_wait_hours", 0.0)) > 0.0:
+                kinds.append(ActionKind.WAIT_LONG)
         self.extra_action_kinds = tuple(kinds)
         self.num_navigation_actions = self.num_charging_nodes + self.fixed_num_stops + 1
         self.extra_action_offset = self.num_navigation_actions + self.num_charge_actions
@@ -1553,16 +1559,23 @@ class EventDrivenTruckEnv(gym.Env):
             self.truck_states[truck.truck_id] = "resting"
             truck.rest_start_time = self.global_clock
             return 0.0
-        if kind is ActionKind.WAIT:
-            # Idle until the next request information or wait_hours (Voccia).
+        if kind in (ActionKind.WAIT, ActionKind.WAIT_LONG):
+            # Idle until the next request information or wait_hours (Voccia); WAIT_LONG waits up to
+            # long_wait_hours instead, and its wake-up event carries that length.
+            long = kind is ActionKind.WAIT_LONG
+            limit = float(self.long_wait_hours) if long else self.extensions.requests.wait_hours
             upcoming = self.request_engine.next_information_time(self.global_clock)
-            wake = self.global_clock + self.extensions.requests.wait_hours
+            wake = self.global_clock + limit
             if upcoming is not None:
                 wake = min(wake, upcoming)
             truck.request_wait_start_time = self.global_clock
             truck._record_event(event_type="IDLE_START", timestamp=self.global_clock)
             self.truck_states[truck.truck_id] = "waiting_for_requests"
-            self._push_ready(truck.truck_id, wake, {"reason": "wait_complete", "start": self.global_clock})
+            data = {"reason": "wait_complete", "start": self.global_clock}
+            if long:
+                data["hours"] = limit
+            self._push_ready(truck.truck_id, wake, data)
+            self.wait_decisions += 1
             return 0.0
         if kind is ActionKind.END_SHIFT:
             truck.battery_at_completion = truck.current_battery

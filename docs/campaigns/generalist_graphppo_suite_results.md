@@ -372,7 +372,198 @@ The policy imitates the planner, is corrected on the states it reaches itself, i
 
 Dominated means some planner setting is no slower, completes as often, fails no more often and takes no more hours. Without hours of service a planner with at most one second of search passes faster than the policy decides, so more training alone cannot create a saving there.
 
-**Open decisions (user).** The next pilot: an objective that charges fleet hours and late deliveries, reported for every class; whether a learned policy is pursued on long haul with hours of service; five seeds only after a pilot is near the gate with hours counted.
+**Open decisions (user).** The next pilot: an objective that charges fleet hours and late deliveries, reported for every class; whether a learned policy is pursued on long haul with hours of service; five seeds only after a pilot is near the gate with hours counted. (Taken on 2026-11-23: next subsection.)
+
+### Charging fleet hours in the objective (suite_v10, pre-registered, development result 2026-11-23)
+
+**Neither arm reaches the registered rule, and the goal is still not met in any class.** The hinge arm is the first planner-free policy to pass the gate with fleet hours counted, on `ca_drayage_combined`. There it is 1.26 times faster than the cheapest passing planner, short of the 1.5 the rule needs. It misses `ca_drayage_combined_t16` by a shortfall of 0.005 and the Texas problem clearly.
+
+User decision of 2026-11-23: "Implement the campaign of what could still work". Amendments 56 to 60 record the design, the two settings and the results.
+
+**Design.** Both arms start from `suite_v9`'s weights after imitation and rerun only PPO with a new reward. Results come from one training seed, on validation seeds only (64 per problem; 32 on the large problems, on which no policy trained).
+
+| Arm | Reward change |
+| --- | --- |
+| Hinge (`broad_free_own_hinge`) | An episode loses 8 times the share of fleet hours above 103 % of the default planner's on the same seed |
+| Linear weight (`broad_free_own_hweight`) | Every fleet hour costs 8 times as much as before |
+
+Both settings were the first that passed a calibration on stored results, fixed before training.
+
+**Files** (in `results/generalist_graphppo/agent/pilots/planner_free/`):
+- `report_classes_hours_v10.txt`: all classes;
+- `report_paired_objective_hinge.txt` and `report_paired_objective_hweight.txt`: each arm against `suite_v9`, seed by seed;
+- `report_hours_calibration.txt`: the calibration.
+
+**The nine request problems the policies trained on.** Each cell gives on-time services as a share of the default planner's, then the extra fleet hours. "Bar" is the cheapest planner that passes with hours (amendment 55). The last column divides the bar's time by the hinge policy's, on one thread; above 1 the policy is faster.
+
+| Problem | `suite_v9` | Hinge | Linear weight | Bar's time / hinge's |
+| --- | --- | --- | --- | --- |
+| ca_drayage_combined | 1.104, +12.3 % | **1.053, -0.0 %, passes** | 0.712, -20.7 % | 1.26 |
+| ca_drayage_combined_t16 | 1.153, +10.6 % | 0.980, -2.4 % (shortfall 0.005) | 0.729, -18.6 % | 1.53 |
+| tx_drayage_combined_t10 | 1.057, +9.8 % | 0.861, -7.6 % | 0.615, -32.2 % | 1.19 |
+| ca_sameday | 0.828, +2.4 % | 0.823, +0.6 % | 0.827, +0.1 % | 1.47 |
+| ca_sameday_t16 | 0.846, +4.9 % | 0.801, +1.6 % | 0.793, +2.7 % | 3.05 |
+| ca_sameday_t40 | 0.700, +13.7 % | 0.694, +12.5 % | 0.707, +9.1 % | 0.57 |
+| chi_sameday_t8 | 0.952, +6.5 % | 0.973, +6.0 % | 0.914, +5.1 % | 0.60 |
+| pnw_sameday_t10 | 0.837, +7.9 % | 0.793, +5.6 % | 0.802, +3.2 % | 0.32 |
+| sea_sameday_t13 | 0.966, +8.5 % | 0.968, +8.1 % | 0.929, +9.9 % | 0.95 |
+| **Distance to the gate with hours** | 0.117 | 0.115 | 0.199 | |
+
+**Drayage.**
+- **Hinge.** Against `suite_v9` it removes the extra hours (37 to 63 fewer per episode) and halves late deliveries. It also loses 1.5 to 7.7 on-time services per episode.
+- **Why the hinge lost its speed margin.** It takes about twice as many decisions per episode at the same cost per decision (p95 27 ms). Its margin over the tuned planner therefore fell from 1.9-3.0 times to 1.2-1.5 times.
+- **Linear weight.** Against the planner it cuts hours by 19 to 32 % and serves 27 to 39 % less on time. An hour weighs more than a service, so the policy stops serving rather than serving more efficiently.
+
+**Same-day.**
+- **Hinge.** Hours fall on all six problems; on-time services stay within 0.05 of `suite_v9`.
+- **Linear weight.** Hours fall on five of six; on-time services are within 0.06 of `suite_v9` and lower on five.
+- **Result.** No problem passes. The shortfall is on-time services, not hours. The bar is three planner iterations, and on `chi_sameday_t8` and `sea_sameday_t13` it is faster than either policy.
+
+**Large untrained request problems.** Both arms serve fewer on time than `suite_v9` on six of seven, and none passes.
+
+**Long haul without hours of service (plain and congested).** No new policy; the policy is dominated as before.
+
+**Hours of service** (amendments 57 and 58; no training). The question was whether the planner's per-decision route search could be replaced by table look-ups. The test was a rule-based executor that follows the planner's customer order without that search.
+- **Pacific Northwest problems.** Driving plans from one second of search, it passes on both, in 4.0 and 5.6 s per episode against 20.7 and 27.1 s for the cheapest passing planner. This lowers the bar a learned policy must beat there by about five times.
+- **Texas problems.** It completes too few episodes, 0.953 and 0.906 with the planner's own plans. A policy that hands routing to tables cannot reach these at less computation, and one that hands it to the planner's search cannot be faster than the planner.
+
+**Open decisions (user).** Further arms are new decisions:
+- another hinge setting;
+- a cost per decision, against the doubled decision count;
+- more seeds of the hinge.
+
+Five seeds come only after an arm reaches the rule.
+
+### A cost per wait and a long wait (suite_v11, pre-registered, development result 2026-11-25)
+
+**Both arms reach the registered rule on drayage.** Each passes the gate with fleet hours counted on two of the three trained drayage problems (`ca_drayage_combined` and `ca_drayage_combined_t16`), is not dominated there, and is 1.57 to 2.60 times faster than the cheapest passing planner. This is the first time a planner-free policy has met the rule. It is a development result: one training seed per arm, validation seeds only. No other class passes.
+
+User decisions of 2026-11-24: "Long wait, 2 margins (Recommended)" and "Cost on wait decisions (Recommended)". Amendments 61 and 62 record the design and the results.
+
+**Design.** Both arms start from the same weights as the `suite_v10` hinge (after imitation) and rerun only PPO.
+- **Why.** The `suite_v10` hinge took twice as many decisions as `suite_v9` because idle trucks re-decided every half hour.
+- **Change 1, a cost per wait.** Every wait decision costs 1/200 of an on-time delivery.
+- **Change 2, a long wait.** A new action: wait until new request information arrives, or 2 h.
+
+| Arm | Hinge | Cost per wait | Long wait |
+| --- | --- | --- | --- |
+| `broad_free_own_hinge_wait` | 8 times the hours share above 103 % of the planner's | yes | yes |
+| `broad_free_own_hinge45_wait` | 8 times the hours share above 104.5 % | yes | yes |
+
+**Files** (in `results/generalist_graphppo/agent/pilots/planner_free/`):
+- `report_classes_hours_v11.txt`: all classes, with the `suite_v10` hinge for comparison;
+- `report_paired_objective_hinge_wait.txt` and `report_paired_objective_hinge45_wait.txt`: each arm against the `suite_v10` hinge, seed by seed.
+
+**The nine request problems the policies trained on.** Each cell gives on-time services as a share of the default planner's, then the extra fleet hours, then the bar's one-thread time divided by the policy's (above 1 the policy is faster). "Bar" is the cheapest planner that passes with hours; on drayage it is the tuned planner at three iterations.
+
+| Problem | `suite_v10` hinge | 3 % margin + cost per wait | 4.5 % margin + cost per wait |
+| --- | --- | --- | --- |
+| ca_drayage_combined | **1.053, -0.0 %, passes, 1.26** | **1.087, +0.3 %, passes, 1.57** | **0.989, -8.0 %, passes, 2.60** |
+| ca_drayage_combined_t16 | 0.980, -2.4 %, 1.53 | **1.071, -1.0 %, passes, 1.85** | **1.123, -3.0 %, passes, 2.55** |
+| tx_drayage_combined_t10 | 0.861, -7.6 %, 1.19 | 0.832, -8.3 %, 1.17 | 0.941, -9.3 % (shortfall 0.022), 2.00 |
+| ca_sameday | 0.823, +0.6 %, 1.47 | 0.830, +0.3 %, 1.47 | 0.801, +1.0 %, 1.43 |
+| ca_sameday_t16 | 0.801, +1.6 %, 3.05 | 0.831, +2.8 %, 3.41 | 0.827, +3.1 %, 3.08 |
+| ca_sameday_t40 | 0.694, +12.5 %, 0.57 | 0.763, +8.1 %, 1.44 | 0.706, +15.0 %, 0.58 |
+| chi_sameday_t8 | 0.973, +6.0 %, 0.60 | 0.968, +6.5 %, 0.66 | 0.975, +5.8 %, 0.56 |
+| pnw_sameday_t10 | 0.793, +5.6 %, 0.32 | 0.848, +5.0 %, 0.38 | 0.835, +5.6 %, 0.35 |
+| sea_sameday_t13 | 0.968, +8.1 %, 0.95 | 0.966, +7.3 %, 1.30 | 0.978, +7.4 %, 0.96 |
+| **Distance to the gate with hours** | 0.115 | 0.093 | 0.116 |
+
+**Drayage.**
+- **Against the tuned planner at three iterations** (the bar):
+  - 4.5 % arm: equal on-time services on `ca_drayage_combined` (x0.969, interval includes zero) with 10 % fewer hours, 2.6 times faster. On `ca_drayage_combined_t16` it is 7 % above on time with 5 % fewer hours, 2.55 times faster.
+  - 3 % arm: 6.5 % above and equal on time, with 2 to 3 % fewer hours.
+- **Late deliveries** stay higher than the tuned planner's: 3.2 to 7.6 per episode against 1.7 to 2.8 (shown, not judged).
+- **Texas** (`tx_drayage_combined_t10`) still fails in both arms. The 4.5 % arm misses by a shortfall of 0.022.
+- **Where the speed comes from.** The greedy policy never chose the long wait in the episodes checked, at updates 13, 26 or the end. The speed comes from fewer waits. The 4.5 % arm takes 99 to 143 decisions per episode on `ca_drayage_combined` and Texas, about as many as `suite_v9` (102 to 133), and 206 to 211 on `ca_drayage_combined_t16` (`suite_v9` not counted there). The 3 % arm still takes 187 to 356.
+  - So the gain is due to the cost per wait and the wider margin, not to the long wait.
+  - Neither arm separates the long wait's own effect from the cost, since both arms have both.
+- **Against the `suite_v10` hinge from the same start** (`ca_drayage_combined_t16`, seed by seed): 4.1 (3 % arm) and 6.4 (4.5 % arm) more on-time services per episode. The 4.5 % arm also uses 24.6 fewer hours per episode on `ca_drayage_combined` and serves 1.9 fewer on time.
+
+**Same-day.**
+- No problem passes in either arm. The shortfall is mainly on-time services (0.70 to 0.98 of the planner's); hours are +0.3 % to +15 %.
+- The planner at three iterations still dominates on three (3 % arm) and four (4.5 % arm) of the six.
+
+**Large untrained request problems.**
+- None passes in either arm.
+- **Drayage.** Hours are now within +2.4 % of the planner, but on time is 0.60 to 0.91.
+- **`chi_sameday_t25`** (3 % arm) is on time 0.974 at +8.1 % hours, against +33.0 % for the `suite_v10` hinge. It passes without hours.
+
+**Long haul (plain, congested stations, hours of service).** No new policy in this campaign: the `suite_v8` line and the hours-of-service result of amendment 58 stand.
+
+**Caveats.**
+- One training seed per arm, on validation seeds; two arms were registered together.
+- Timing comes from two seeds on one thread. The 3 % arm's 1.57 on `ca_drayage_combined` is close to the 1.5 line.
+- The 16-seed reading during training overstated the 4.5 % arm on Texas (0.960 against 0.941 on 64 seeds).
+
+**Cost:** about 1 620 SBU.
+
+**Open decision (user).** As registered, five seeds come only with a new amendment and the user's decision. The test seeds are untouched. (Decided 2026-11-26: five seeds and a control; see the next subsection, which also corrects "never chose the long wait": that holds for seed 0 only.)
+
+### Five training seeds and a cost-only control (suite_v11 / suite_v12, pre-registered, confirmation 2026-11-28)
+
+**Confirmed.** The 4.5 % arm is confirmed on validation seeds that no policy had been evaluated on (indices 64 to 127). All five training seeds reach the registered rule there; at least three were required. Each seed passes the gate with fleet hours counted on `ca_drayage_combined` and `ca_drayage_combined_t16`. It is not dominated by any planner point and is 1.61 to 2.63 times faster than the cheapest passing planner. Two of the five also pass Texas. This replicates a development result; it is not a test claim, and the test seeds are untouched.
+
+User decisions of 2026-11-26: "Full 5 seeds, 4.5 % arm (Recommended)" and "Yes, cost-only control (Recommended)". Amendments 63 and 64 record the design and the results.
+
+**Design.**
+- **Seeds.** Seeds 1 to 4 rerun the whole pipeline: imitation (behaviour cloning, then 20 DAgger rounds), then 39 PPO updates of the 4.5 % arm. Seed 0 is the run of the previous subsection.
+- **Control.** The 4.5 % margin with the cost per wait but no long-wait action, trained from seed 0's state after imitation (campaign `suite_v12`).
+- **Confirmation seeds.** Validation indices 64 to 127 of the nine trained request problems. The planner points that set the bar were run on them first.
+- **Rule** (registered): the arm is confirmed if at least 3 of its 5 seeds reach the rule of amendments 56 and 61 on these seeds.
+
+**Files** (in `results/generalist_graphppo/agent/pilots/planner_free/`):
+- `report_classes_hours_confirm_c64.txt`: the registered reading on seeds 64 to 127;
+- `report_classes_hours_v11_five_seeds.txt`: development seeds 0 to 63, every class, the five seeds and the control;
+- `report_paired_objective_hinge45_cost.txt` and `report_paired_objective_hinge45_cost_c64.txt`: the control against seed 0, seed by seed.
+
+**The three trained drayage problems, confirmation seeds.** Each cell gives on-time services as a share of the default planner's, the extra fleet hours, and the bar's one-thread time divided by the policy's. The bar is the tuned planner at three iterations (5.4 s, 15.0 s and 18.0 s per episode).
+
+| Seed | ca_drayage_combined | ca_drayage_combined_t16 | tx_drayage_combined_t10 |
+| --- | --- | --- | --- |
+| s0 | **0.985, -9.3 %, passes, 2.30** | **1.083, -2.6 %, passes, 2.63** | **0.972, -7.2 %, passes, 2.32** |
+| s1 | **1.121, +0.7 %, passes, 1.72** | **1.070, -0.9 %, passes, 2.22** | 0.892, -10.0 % (shortfall 0.069), 1.72 |
+| s2 | **1.137, +0.6 %, passes, 1.61** | **1.068, -0.5 %, passes, 2.13** | 0.941, -2.8 % (shortfall 0.021), 1.85 |
+| s3 | **1.140, -3.2 %, passes, 1.81** | **1.083, -3.3 %, passes, 2.31** | **0.998, -5.8 %, passes, 1.94** |
+| s4 | **1.174, -0.7 %, passes, 1.77** | **1.145, -0.8 %, passes, 2.07** | 0.959, -6.4 % (shortfall 0.003), 1.88 |
+| Control | 1.046, -0.5 %, passes, 1.15 (too slow) | 0.929, -3.7 % (shortfall 0.053), 1.49 | 0.834, -9.8 % (shortfall 0.127), 1.38 |
+
+The gate compares on-time services with the per-seed best known rows. That is why s4 fails Texas at 0.959 of the planner's.
+
+**Against the bar** (tuned planner at three iterations, paired, confirmation seeds):
+- **`ca_drayage_combined`.** Seeds 1 to 4 deliver 7.5 to 12.6 % more on time with 1 to 5 % fewer hours. Seed 0 delivers 5.6 % fewer with 11 % fewer hours.
+- **`ca_drayage_combined_t16`.** Equal (seeds 1 and 2) or 3 to 9 % more on time, with 3 to 6 % fewer hours.
+- **Texas.** 8 to 18 % fewer on time with 6 to 13 % fewer hours, in every seed.
+- **Late deliveries** stay higher than the bar's: 2.7 to 7.9 per episode against 1.1 to 3.2 (shown, not judged).
+
+**Development seeds 0 to 63.** All five seeds reach the rule there too, 1.85 to 2.60 times faster than the bar on the two California problems. Seed 3 also passes Texas. Distance to the gate with hours on the nine trained problems: 0.082 to 0.116 for the five seeds, against 0.123 for the control.
+
+**Where the speed comes from (a correction).** The previous subsection said the greedy policy never takes the long wait. That holds for seed 0 only.
+- **Seeds 1 to 4** take it 31 to 82 times per drayage episode, 63 to 100 % of their waits.
+- **Seed 0** keeps waits few instead.
+- **The control**, which lacks the action, makes 120 to 268 short waits per episode on the half-hour timer. It needs 217 to 415 decisions per episode, against 99 to 258 for the five seeds.
+- **So** the wait cost alone did not remove the repeated waits. With the long-wait action, every seed found a way to re-decide less often.
+- **Against seed 0** (seed by seed), the control serves 6.9 and 3.8 fewer on time per episode on `ca_drayage_combined_t16` and Texas. One control seed: indicative only.
+
+**Same-day.** No problem passes, for any seed or the control, on either seed set. For the five seeds on development seeds, on time is 0.71 to 0.98 of the planner's, at +0.5 % to +15 % hours. `chi_sameday_t8` and `sea_sameday_t13` pass without hours for every seed. A planner point dominates on three or four of the six.
+
+**Large untrained request problems** (32 development seeds).
+- None passes for any seed.
+- On the three large drayage problems, seeds 1 to 4 use 9.8 to 15.3 % more hours than the planner (seed 0: -7.7 to +0.3 %), at on time 0.49 to 0.82.
+- `chi_sameday_t25` passes without hours for all five seeds (on time 0.957 to 0.976, hours +12.0 to +17.5 %).
+
+**Long haul (plain, congested stations, hours of service).** No new line: the `suite_v8` line and amendment 58 stand.
+
+**Caveats.**
+- These are validation seeds, not test seeds.
+- Timing uses two seeds on one thread.
+- One control seed.
+- The long-wait counts come from two seeds per problem.
+- The result covers the two California drayage problems for every seed and Texas for two of five; same-day and long haul are unchanged.
+
+**Cost:** about 8 280 SBU of the 9 000 estimated.
+
+**Open decision (user).** What follows, for example a fresh test bank for a test claim on drayage, or work on another class. No job is running.
 
 ## 4. Integrity of the test
 

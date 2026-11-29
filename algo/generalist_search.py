@@ -122,6 +122,10 @@ def safe_actions(env, kinds, targets, values, energies, feasible, index, energy,
                     stops.append(delivery)  # a pickup: its delivery follows
             if now + road.hours(here, target) + finish(target, left, stops) > horizon + _TOLERANCE:
                 keep[action] = False
+        elif kind is ActionKind.WAIT_LONG:
+            # A long wait must end in time to drive home (the 0.5 h wait stays offered).
+            if now + float(getattr(env, "long_wait_hours", 0.0)) + finish(here, battery, on_board) > horizon + _TOLERANCE:
+                keep[action] = False
         elif kind is ActionKind.CHARGE:
             try:
                 after, charge_hours, _ = env._certificate_charge_transition(here, battery, float(values[action]))

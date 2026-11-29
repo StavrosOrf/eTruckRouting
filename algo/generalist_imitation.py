@@ -553,7 +553,10 @@ def store_fingerprint(problems: Sequence, spec: ObservationSpec, episodes: Seque
     for problem in problems:
         digest.update(problem.name.encode())
         digest.update(hashlib.sha256(Path(problem.config).read_bytes()).hexdigest().encode())
-    digest.update(json.dumps(asdict(spec), sort_keys=True).encode())
+    view = asdict(spec)
+    if not view.get("long_wait_hours"):
+        view.pop("long_wait_hours", None)  # a view without the long wait keeps its fingerprint (amendment 61)
+    digest.update(json.dumps(view, sort_keys=True).encode())
     for problem, seed, actions in episodes:
         digest.update(json.dumps([int(problem), int(seed), [int(action) for action in actions]]).encode())
     return digest.hexdigest()

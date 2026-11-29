@@ -3,6 +3,7 @@
 import json
 import shutil
 from dataclasses import asdict
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -839,3 +840,60 @@ def test_the_expert_share_and_the_episodes_of_the_imitation_stage() -> None:
     with pytest.raises(SystemExit, match="PATTERN=N"):
         pretrain_episodes(Namespace(dagger_pretrain_episodes=1, dagger_pretrain_episodes_by=["sameday"], dagger_episodes=1), problems)
 
+
+
+def test_a_fork_into_another_campaign_trains_its_own_reward_from_update_0(suite, tmp_path) -> None:
+    """Amendment 56: the hours-aware arm starts from another run's state after the imitation stage, in another
+    campaign folder (configurations copied, same bytes), re-scores update 0 under its own reward and resumes plainly."""
+    from scripts.training import train_generalist_ppo as cli
+
+    problems, rows = suite
+    (tmp_path / "problems.json").write_text(json.dumps([asdict(problem) for problem in problems]))
+    references = tmp_path / "references"
+    references.mkdir()
+    for name, values in rows.items():
+        (references / f"{name}.json").write_text(json.dumps({str(seed): row for seed, row in values.items()}))
+    demonstrations = tmp_path / "bks" / "static"
+    demonstrations.mkdir(parents=True)
+    (demonstrations / "train_demonstrations.json").write_text(json.dumps(list(rows["static"].values())))
+    common = [
+        "--references", str(references),
+        "--num-envs", "3", "--rollout-steps", "4", "--minibatch-size", "6", "--epochs", "1",
+        "--hidden-dim", "16", "--encoder-layers", "1", "--charger-budget", "10000",
+        "--bc-episodes", "2", "--pretrain-epochs", "1", "--demonstrations", str(tmp_path / "bks"),
+        "--bc-coefficient", "0.5", "--bc-batch-size", "8", "--dagger-expert", "teacher", "hos=none",
+        "--dagger-every", "2", "--dagger-episodes", "1", "--dagger-envs-per-problem", "1",
+        "--dagger-pretrain-rounds", "1", "--dagger-pretrain-epochs", "1",
+        "--train-scenarios", "6", "--validation-scenarios", "1", "--validate-every", "100",
+        "--rollout-workers", "1", "--total-timesteps", "24", "--output", str(tmp_path / "training"),
+    ]
+    cli.main(["--problems", str(tmp_path / "problems.json"), *common, "--run-name", "main"])
+    run = tmp_path / "training" / "main"
+    # Another campaign: the same configurations under another folder.
+    elsewhere = tmp_path / "campaign2"
+    elsewhere.mkdir()
+    copies = []
+    for problem in problems:
+        shutil.copy2(problem.config, elsewhere / Path(problem.config).name)
+        copies.append({**asdict(problem), "config": str(elsewhere / Path(problem.config).name)})
+    (elsewhere / "problems.json").write_text(json.dumps(copies))
+    fork = tmp_path / "training" / "fork"
+    fork.mkdir()
+    shutil.copy2(run / "training_update0.pt", fork / "training.pt")
+    forked = ["--problems", str(elsewhere / "problems.json"), *common, "--run-name", "fork",
+              "--hours-weight", "3", "--late-weight", "1.0", "--resume", str(fork / "training.pt")]
+    with pytest.raises(ValueError, match="reward differs"):
+        cli.main(forked)
+    shutil.copy2(run / "training_update0.pt", fork / "training.pt")
+    cli.main([*forked, "--resume-with-new-reward"])
+    main_validation = json.loads((run / "validation_history.json").read_text())
+    fork_validation = json.loads((fork / "validation_history.json").read_text())
+    assert [row["update"] for row in fork_validation][0] == 0
+    assert fork_validation[0]["selection_score"] != main_validation[0]["selection_score"]
+    record = json.loads((fork / "run_config.json").read_text())
+    assert record["reward"]["hours_weight"] == 3.0 and record["reward"]["late_weight"] == 1.0
+    assert record["forked_reward_from"]["hours_weight"] == 1.0
+    assert [r["update"] for r in json.loads((fork / "training_history.json").read_text())] == [1, 2]
+    # A later resume of the fork (same reward) needs no flag; with the flag it changes nothing.
+    cli.main([*forked[:-2], "--resume", str(fork / "training.pt")])
+    cli.main([*forked[:-2], "--resume", str(fork / "training.pt"), "--resume-with-new-reward"])

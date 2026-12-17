@@ -7,8 +7,8 @@ construction.  Only the policy architecture differs between runs.
 
 from __future__ import annotations
 
-import random
 import math
+import random
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -37,6 +37,8 @@ class PPOConfig:
     learning_rate: float = 3e-4
     anneal_learning_rate: bool = True
     gamma: float = 0.99
+    smdp_discount_mode: str = "step"
+    discount_rate: float = 0.0
     gae_lambda: float = 0.95
     clip_range: float = 0.2
     value_clip_range: float = 0.2
@@ -105,6 +107,12 @@ class PPOConfig:
             raise ValueError("deviation_penalty must be finite and nonnegative")
         if not 0.0 <= self.gamma <= 1.0:
             raise ValueError("gamma must lie in [0, 1]")
+        if self.smdp_discount_mode not in ("step", "exp_rate", "gamma_dt"):
+            raise ValueError(
+                "smdp_discount_mode must be 'step', 'exp_rate', or 'gamma_dt'"
+            )
+        if not math.isfinite(self.discount_rate) or self.discount_rate < 0.0:
+            raise ValueError("discount_rate must be finite and nonnegative")
         if not 0.0 <= self.gae_lambda <= 1.0:
             raise ValueError("gae_lambda must lie in [0, 1]")
         if self.clip_range <= 0.0:
@@ -152,8 +160,14 @@ class RunningReturnScale:
     def scale(self) -> float:
         return float(np.sqrt(self._variance) + self._epsilon)
 
-    def update(self, rewards: np.ndarray, dones: np.ndarray) -> None:
-        self._returns = self._returns * self._gamma + rewards.astype(np.float64)
+    def update(
+        self,
+        rewards: np.ndarray,
+        dones: np.ndarray,
+        discounts: np.ndarray | None = None,
+    ) -> None:
+        step_gamma = self._gamma if discounts is None else discounts.astype(np.float64)
+        self._returns = self._returns * step_gamma + rewards.astype(np.float64)
         batch_mean = float(self._returns.mean())
         batch_variance = float(self._returns.var())
         batch_count = float(self._returns.size)
@@ -347,6 +361,7 @@ class SyncCanonicalVecEnv:
         self._seed_position = 0
         self.observation_size = int(self.envs[0].observation_space.shape[0])
         self.action_size = int(self.envs[0].action_space.n)
+        self.last_sojourn_times = np.zeros(self.num_envs, dtype=np.float32)
 
     def _next_seed(self) -> int:
         if self._seed_stream is not None:
@@ -362,6 +377,7 @@ class SyncCanonicalVecEnv:
             observation, _ = env.reset(seed=self._next_seed())
             observations.append(observation)
             masks.append(policy_action_mask(env))
+        self.last_sojourn_times = np.zeros(self.num_envs, dtype=np.float32)
         return np.stack(observations), np.stack(masks)
 
     def step(
@@ -370,6 +386,7 @@ class SyncCanonicalVecEnv:
         observations, masks = [], []
         rewards = np.zeros(self.num_envs, dtype=np.float32)
         dones = np.zeros(self.num_envs, dtype=bool)
+        dts = np.zeros(self.num_envs, dtype=np.float32)
         infos: list[dict] = []
         for index, env in enumerate(self.envs):
             observation, reward, terminated, truncated, info = env.step(
@@ -377,6 +394,7 @@ class SyncCanonicalVecEnv:
             )
             rewards[index] = float(reward)
             dones[index] = bool(terminated or truncated)
+            dts[index] = float(info.get("sojourn_time", 0.0))
             if dones[index]:
                 info = dict(info)
                 info["terminal_observation"] = observation
@@ -386,6 +404,7 @@ class SyncCanonicalVecEnv:
             observations.append(observation)
             masks.append(policy_action_mask(env))
             infos.append(info)
+        self.last_sojourn_times = dts
         return np.stack(observations), rewards, dones, np.stack(masks), infos
 
     def close(self) -> None:
@@ -474,6 +493,7 @@ def _worker_loop(connection, env_factory, seeds, shaping) -> None:
             observations, masks = [], []
             rewards = np.zeros(len(envs), dtype=np.float32)
             dones = np.zeros(len(envs), dtype=bool)
+            dts = np.zeros(len(envs), dtype=np.float32)
             infos: list[dict | None] = []
             for index, env in enumerate(envs):
                 observation, reward, terminated, truncated, info = env.step(
@@ -481,6 +501,7 @@ def _worker_loop(connection, env_factory, seeds, shaping) -> None:
                 )
                 rewards[index] = float(reward)
                 dones[index] = bool(terminated or truncated)
+                dts[index] = float(info.get("sojourn_time", 0.0))
                 if dones[index]:
                     compact = summarize(info, observation, truncated and not terminated)
                     rewards[index] += shaping.terminal_adjustment(compact)
@@ -491,7 +512,7 @@ def _worker_loop(connection, env_factory, seeds, shaping) -> None:
                 observations.append(observation)
                 masks.append(policy_action_mask(env))
             connection.send(
-                (np.stack(observations), rewards, dones, np.stack(masks), infos)
+                (np.stack(observations), rewards, dones, np.stack(masks), infos, dts)
             )
     finally:
         for env in envs:
@@ -574,11 +595,13 @@ class WorkerCanonicalVecEnv:
             self.action_size = int(probe.action_space.n)
         finally:
             probe.close()
+        self.last_sojourn_times = np.zeros(self.num_envs, dtype=np.float32)
 
     def reset(self) -> tuple[np.ndarray, np.ndarray]:
         for connection in self._connections:
             connection.send(("reset", None))
         parts = [connection.recv() for connection in self._connections]
+        self.last_sojourn_times = np.zeros(self.num_envs, dtype=np.float32)
         return (
             np.concatenate([part[0] for part in parts]),
             np.concatenate([part[1] for part in parts]),
@@ -593,6 +616,7 @@ class WorkerCanonicalVecEnv:
         infos: list[dict] = []
         for part in parts:
             infos.extend({} if info is None else info for info in part[4])
+        self.last_sojourn_times = np.concatenate([part[5] for part in parts])
         return (
             np.concatenate([part[0] for part in parts]),
             np.concatenate([part[1] for part in parts]),
@@ -853,6 +877,17 @@ class CanonicalPPO:
         observations, masks = self.envs.reset()
         return self._to_tensor(observations), self._to_bool(masks)
 
+    def _step_discounts(self, dts: np.ndarray) -> np.ndarray:
+        mode = self.config.smdp_discount_mode
+        dt = np.maximum(0.0, np.asarray(dts, dtype=np.float32))
+        if mode == "step":
+            return np.full(dt.shape, self.config.gamma, dtype=np.float32)
+        if mode == "exp_rate":
+            return np.exp(-float(self.config.discount_rate) * dt).astype(np.float32)
+        if mode == "gamma_dt":
+            return np.power(float(self.config.gamma), dt).astype(np.float32)
+        raise ValueError(f"unsupported smdp_discount_mode: {mode!r}")
+
     def _collect_rollout(
         self,
         observation_tensor: torch.Tensor,
@@ -874,6 +909,7 @@ class CanonicalPPO:
         logprob_buffer = torch.zeros((steps, num_envs), device=self.device)
         reward_buffer = torch.zeros((steps, num_envs), device=self.device)
         done_buffer = torch.zeros((steps, num_envs), device=self.device)
+        discount_buffer = torch.zeros((steps, num_envs), device=self.device)
         value_buffer = torch.zeros((steps, num_envs), device=self.device)
 
         for step in range(steps):
@@ -890,9 +926,16 @@ class CanonicalPPO:
             observations, rewards, dones, masks, infos = self.envs.step(
                 actions.cpu().numpy()
             )
+            dts = getattr(
+                self.envs,
+                "last_sojourn_times",
+                np.zeros(num_envs, dtype=np.float32),
+            )
+            step_gamma = self._step_discounts(dts)
+            discount_buffer[step] = torch.as_tensor(step_gamma, device=self.device)
             self.total_steps += num_envs
             if self.reward_scale is not None:
-                self.reward_scale.update(rewards, dones)
+                self.reward_scale.update(rewards, dones, discounts=step_gamma)
                 rewards = self.reward_scale.normalize(rewards)
             reward_buffer[step] = torch.as_tensor(rewards, device=self.device)
             done_buffer[step] = torch.as_tensor(
@@ -924,7 +967,7 @@ class CanonicalPPO:
                     terminal_values = self.policy.predict_values(terminal_batch)
                 for position, index in enumerate(truncated_indices):
                     reward_buffer[step, index] += (
-                        config.gamma * terminal_values[position]
+                        discount_buffer[step, index] * terminal_values[position]
                     )
             for info in infos:
                 if "terminal_observation" in info:
@@ -935,7 +978,11 @@ class CanonicalPPO:
         with torch.no_grad():
             last_value = self.policy.predict_values(observation_tensor)
         advantages = self._compute_advantages(
-            reward_buffer, value_buffer, done_buffer, last_value
+            reward_buffer,
+            value_buffer,
+            done_buffer,
+            last_value,
+            discounts=discount_buffer,
         )
         returns = advantages + value_buffer
         return (
@@ -960,6 +1007,8 @@ class CanonicalPPO:
         values: torch.Tensor,
         dones: torch.Tensor,
         last_value: torch.Tensor,
+        *,
+        discounts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         config = self.config
         advantages = torch.zeros_like(rewards)
@@ -969,8 +1018,9 @@ class CanonicalPPO:
             next_value = (
                 last_value if step == config.rollout_steps - 1 else values[step + 1]
             )
-            delta = rewards[step] + config.gamma * next_value * continues - values[step]
-            running = delta + config.gamma * config.gae_lambda * continues * running
+            step_gamma = config.gamma if discounts is None else discounts[step]
+            delta = rewards[step] + step_gamma * next_value * continues - values[step]
+            running = delta + step_gamma * config.gae_lambda * continues * running
             advantages[step] = running
         return advantages
 
@@ -1148,6 +1198,8 @@ class CanonicalPPO:
             "num_envs",
             "rollout_steps",
             "gamma",
+            "smdp_discount_mode",
+            "discount_rate",
             "gae_lambda",
             "schedule_timesteps",
             "expert_coefficient",

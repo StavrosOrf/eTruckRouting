@@ -2226,7 +2226,10 @@ class EventDrivenTruckEnv(gym.Env):
             observation, reward, terminated, truncated, info
         """
         if self._episode_ended:
-            return (self._get_observation(), 0.0, *self._episode_end_flags, self._get_info())
+            info = self._get_info()
+            info["sojourn_time"] = 0.0
+            info["elapsed_work"] = 0.0
+            return (self._get_observation(), 0.0, *self._episode_end_flags, info)
         if self.active_truck_id is None:
             truncated = self._check_truncated()
             terminated = self._check_terminated()
@@ -2235,11 +2238,15 @@ class EventDrivenTruckEnv(gym.Env):
                 + self._consume_completion_penalties()
             )
             self.episode_reward += reward
-            return self._get_observation(), reward, terminated, truncated, self._get_info()
+            info = self._get_info()
+            info["sojourn_time"] = 0.0
+            info["elapsed_work"] = 0.0
+            return self._get_observation(), reward, terminated, truncated, info
 
         truck = self.trucks[self.active_truck_id]
         reward = 0.0
         invalid_actions_before = self.invalid_action_count
+        clock_before = float(self.global_clock)
         operating_before = extract_operational_metrics(self).total_operating_time
         
         # Reject malformed/out-of-envelope integers before indexing or logging.
@@ -2379,7 +2386,9 @@ class EventDrivenTruckEnv(gym.Env):
         self.completed_delivery_reward = 0.0
         self.waiting_penalty_buffer = 0.0
         elapsed_work = extract_operational_metrics(self).total_operating_time - operating_before
-        reward -= max(0.0, elapsed_work) * self.reward_config["time_multiplier"]
+        elapsed_work_clamped = max(0.0, float(elapsed_work))
+        sojourn_time = max(0.0, float(self.global_clock) - clock_before)
+        reward -= elapsed_work_clamped * self.reward_config["time_multiplier"]
         self.episode_reward += reward
         
         if self.verbose:
@@ -2403,6 +2412,8 @@ class EventDrivenTruckEnv(gym.Env):
         info["reward"] = reward
         info["active_truck_id"] = self.active_truck_id
         info["global_clock"] = self.global_clock
+        info["sojourn_time"] = sojourn_time
+        info["elapsed_work"] = elapsed_work_clamped
 
         return obs, reward, terminated, truncated, info
 

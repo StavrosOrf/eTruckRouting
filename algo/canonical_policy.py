@@ -18,14 +18,19 @@ from torch import nn
 from torch.distributions import Categorical
 
 from algo.action_heads import ACTION_HEAD_TYPES, build_action_head
-from algo.canonical_encoders import STATE_ENCODER_TYPES, build_state_encoder
+from algo.action_pair_features import ACTION_PAIR_FEATURE_DIM, action_pair_features
+from algo.canonical_encoders import (
+    RAW_ID_ACTION_INDICES,
+    STATE_ENCODER_TYPES,
+    _zero_columns,
+    build_state_encoder,
+)
 from algo.canonical_state import (
     ACTION_FEATURE_DIM,
     CanonicalTensors,
     scatter_logits,
     unpack_flat_observation,
 )
-from algo.action_pair_features import ACTION_PAIR_FEATURE_DIM, action_pair_features
 from algo.progress_features import (
     PROGRESS_FEATURE_DIM,
     ProgressActionFeatures,
@@ -71,6 +76,7 @@ class CanonicalPolicyConfig:
     action_edge_gating: bool = False
     critic_encoder_stop_gradient: bool = False
     nonlinear_edge_messages: bool = False
+    id_free_features: bool = False
     progress_action_features: bool = False
     progress_station_ids: tuple[int, ...] = ()
     progress_station_hops: tuple[tuple[float, ...], ...] = ()
@@ -189,6 +195,7 @@ class CanonicalActorCritic(nn.Module):
             config.encoder_output_dim,
             num_layers=config.encoder_layers,
             nonlinear_edge_messages=config.nonlinear_edge_messages,
+            id_free_features=config.id_free_features,
         )
         self.action_head = build_action_head(
             config.action_head,
@@ -217,19 +224,32 @@ class CanonicalActorCritic(nn.Module):
             nn.Linear(config.hidden_dim, 1),
         )
 
-    def unpack(self, observation: torch.Tensor) -> CanonicalTensors:
-        return unpack_flat_observation(observation, self.config.shape)
+    def unpack(
+        self,
+        observation: torch.Tensor,
+        shape: CanonicalShapeSpec | None = None,
+    ) -> CanonicalTensors:
+        resolved_shape = self.config.shape if shape is None else shape
+        if self.config.state_encoder == "flat" and resolved_shape != self.config.shape:
+            raise ValueError("FlatStateEncoder requires fixed observation shape")
+        return unpack_flat_observation(observation, resolved_shape)
 
-    def observe(self, observation: torch.Tensor) -> None:
+    def observe(
+        self,
+        observation: torch.Tensor,
+        shape: CanonicalShapeSpec | None = None,
+    ) -> None:
         """Fold a batch of observations into the shared normalizer statistics."""
-        self.encoder.observe(self.unpack(observation))
+        self.encoder.observe(self.unpack(observation, shape=shape))
 
     def forward(
         self,
         observation: torch.Tensor,
         action_mask: torch.Tensor | None = None,
+        *,
+        shape: CanonicalShapeSpec | None = None,
     ) -> PolicyOutput:
-        tensors = self.unpack(observation)
+        tensors = self.unpack(observation, shape=shape)
         unmasked = self.config.allow_infeasible_actions
         action_rows, ptr = tensors.ragged_actions(
             action_mask, allow_infeasible=unmasked
@@ -252,6 +272,8 @@ class CanonicalActorCritic(nn.Module):
             action_rows = self.encoder.normalizer._standardize(
                 "action", tensors.action
             )[feasible]
+        if self.config.id_free_features:
+            action_rows = _zero_columns(action_rows, RAW_ID_ACTION_INDICES)
         if self.progress_features is not None:
             action_rows = torch.cat(
                 (action_rows, self.progress_features(tensors)[feasible]), dim=-1
@@ -280,7 +302,7 @@ class CanonicalActorCritic(nn.Module):
                 (
                     action_rows,
                     active_embedding.unsqueeze(1).expand(
-                        -1, self.config.max_actions, -1
+                        -1, tensors.action.shape[1], -1
                     )[feasible],
                     target_embedding[feasible],
                 ),
@@ -306,13 +328,18 @@ class CanonicalActorCritic(nn.Module):
         values = self.value_head(value_input).squeeze(-1)
         return PolicyOutput(logits=logits, values=values, feasible_mask=feasible)
 
-    def predict_values(self, observation: torch.Tensor) -> torch.Tensor:
+    def predict_values(
+        self,
+        observation: torch.Tensor,
+        *,
+        shape: CanonicalShapeSpec | None = None,
+    ) -> torch.Tensor:
         """Value estimate that never touches the action head.
 
         Terminal observations can legitimately expose an empty feasible set, so
         bootstrapping must not require a valid action distribution.
         """
-        embedding = self.encoder(self.unpack(observation))
+        embedding = self.encoder(self.unpack(observation, shape=shape))
         value_input = embedding.detach() if self.config.critic_encoder_stop_gradient else embedding
         return self.value_head(value_input).squeeze(-1)
 
@@ -322,9 +349,11 @@ class CanonicalActorCritic(nn.Module):
         observation: torch.Tensor,
         action_mask: torch.Tensor | None = None,
         deterministic: bool = False,
+        *,
+        shape: CanonicalShapeSpec | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return sampled actions, their log probabilities, and state values."""
-        output = self(observation, action_mask)
+        output = self(observation, action_mask, shape=shape)
         distribution = output.distribution()
         if deterministic:
             actions = torch.argmax(output.logits, dim=-1)
@@ -337,9 +366,11 @@ class CanonicalActorCritic(nn.Module):
         observation: torch.Tensor,
         actions: torch.Tensor,
         action_mask: torch.Tensor | None = None,
+        *,
+        shape: CanonicalShapeSpec | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Score stored actions; refuses any action outside the hard mask."""
-        output = self(observation, action_mask)
+        output = self(observation, action_mask, shape=shape)
         chosen = output.feasible_mask.gather(1, actions.view(-1, 1).long()).squeeze(1)
         if not bool(chosen.all().item()):
             offending = int(torch.nonzero(~chosen).view(-1)[0].item())

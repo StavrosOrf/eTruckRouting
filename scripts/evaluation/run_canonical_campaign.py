@@ -61,7 +61,12 @@ class CanonicalPolicyRunner:
         mask = torch.as_tensor(
             np.expand_dims(policy_action_mask(env), 0), dtype=torch.bool
         )
-        actions, _, _ = self.policy.act(batch, mask, deterministic=self.deterministic)
+        actions, _, _ = self.policy.act(
+            batch,
+            mask,
+            deterministic=self.deterministic,
+            shape=env.canonical_shape,
+        )
         return int(actions[0].item())
 
 
@@ -99,8 +104,12 @@ def build_policy(name: str, settings: dict):
     if name == "bnp":
         # Exact branch-and-price on the nominal problem; certificates written
         # offline by solve_branch_and_price.py are reused when present.
-        from EVRoutingEnv.baselines.optimization.branch_and_price.julia_bridge import BPParameters
-        from EVRoutingEnv.baselines.optimization.branch_and_price.policy import BranchAndPricePolicy
+        from EVRoutingEnv.baselines.optimization.branch_and_price.julia_bridge import (
+            BPParameters,
+        )
+        from EVRoutingEnv.baselines.optimization.branch_and_price.policy import (
+            BranchAndPricePolicy,
+        )
 
         return BranchAndPricePolicy(
             BPParameters(**settings.get("parameters", {})),
@@ -109,8 +118,12 @@ def build_policy(name: str, settings: dict):
     if name == "rb_alns":
         # RoutingBlocks ALNS with exact charging pricing (solver interpreter in
         # .venv-rb); certificates from solve_routingblocks.py are reused when present.
-        from EVRoutingEnv.baselines.optimization.routingblocks_alns.bridge import RBParameters
-        from EVRoutingEnv.baselines.optimization.routingblocks_alns.policy import RoutingBlocksPolicy
+        from EVRoutingEnv.baselines.optimization.routingblocks_alns.bridge import (
+            RBParameters,
+        )
+        from EVRoutingEnv.baselines.optimization.routingblocks_alns.policy import (
+            RoutingBlocksPolicy,
+        )
 
         return RoutingBlocksPolicy(
             RBParameters(**settings.get("parameters", {})),

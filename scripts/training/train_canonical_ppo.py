@@ -62,6 +62,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--entropy-coefficient", type=float, default=0.01)
     parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument(
+        "--smdp-discount-mode",
+        default="step",
+        choices=["step", "exp_rate", "gamma_dt"],
+    )
+    parser.add_argument("--discount-rate", type=float, default=0.0)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--schedule-timesteps", type=int, default=None)
     parser.add_argument("--stop-after-timesteps", type=int, default=None)
@@ -74,6 +80,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nonlinear-edge-messages", action="store_true")
     parser.add_argument("--action-edge-gating", action="store_true")
     parser.add_argument("--critic-encoder-stop-gradient", action="store_true")
+    parser.add_argument("--id-free-features", action="store_true")
     parser.add_argument("--progress-action-features", action="store_true")
     parser.add_argument("--completion-shield", action="store_true")
     parser.add_argument("--completion-capacity-lookahead", action="store_true")
@@ -340,6 +347,7 @@ def main() -> None:
         nonlinear_edge_messages=arguments.nonlinear_edge_messages,
         action_edge_gating=arguments.action_edge_gating,
         critic_encoder_stop_gradient=arguments.critic_encoder_stop_gradient,
+        id_free_features=arguments.id_free_features,
         progress_action_features=arguments.progress_action_features,
     )
     probe.close()
@@ -353,6 +361,8 @@ def main() -> None:
         learning_rate=arguments.learning_rate,
         entropy_coefficient=arguments.entropy_coefficient,
         gamma=arguments.gamma,
+        smdp_discount_mode=arguments.smdp_discount_mode,
+        discount_rate=arguments.discount_rate,
         gae_lambda=arguments.gae_lambda,
         schedule_timesteps=arguments.schedule_timesteps,
         seed=arguments.seed,

@@ -18,13 +18,144 @@ from algo.canonical_state import (
     NODE_FEATURE_DIMS,
     CanonicalTensors,
 )
-from EVRoutingEnv.state.features import NODE_TYPES, RELATION_TYPES
+from EVRoutingEnv.state.features import (
+    ACTION_FEATURES,
+    CHARGER_FEATURES,
+    CUSTOMER_FEATURES,
+    GLOBAL_FEATURES,
+    NODE_TYPES,
+    RELATION_TYPES,
+    TRUCK_FEATURES,
+)
 from EVRoutingEnv.state.representations import CanonicalShapeSpec
 
 
 STATE_ENCODER_TYPES = ("flat", "deep_sets", "hetero_graph", "attention")
 _CLIP = 10.0
 _EPSILON = 1e-6
+
+IDENTITY_EDGE_DIM = 4
+RAW_ID_NODE_INDICES: dict[str, tuple[int, ...]] = {
+    "truck": (
+        TRUCK_FEATURES.index("current_node"),
+        TRUCK_FEATURES.index("route_destination"),
+    ),
+    "customer": (
+        CUSTOMER_FEATURES.index("task_id"),
+        CUSTOMER_FEATURES.index("node_id"),
+        CUSTOMER_FEATURES.index("claimed_by"),
+        CUSTOMER_FEATURES.index("preassigned_to"),
+        CUSTOMER_FEATURES.index("pickup_node"),
+    ),
+    "charger": (CHARGER_FEATURES.index("node_id"),),
+}
+RAW_ID_ACTION_INDICES: tuple[int, ...] = (ACTION_FEATURES.index("target_node"),)
+RAW_ID_GLOBAL_INDICES: tuple[int, ...] = (GLOBAL_FEATURES.index("active_truck_id"),)
+_TRUCK_CURR_COL = TRUCK_FEATURES.index("current_node")
+_TRUCK_DEST_COL = TRUCK_FEATURES.index("route_destination")
+_CUST_NODE_COL = CUSTOMER_FEATURES.index("node_id")
+_CUST_CLAIMED_COL = CUSTOMER_FEATURES.index("claimed_by")
+_CUST_PREASSIGN_COL = CUSTOMER_FEATURES.index("preassigned_to")
+_CHG_NODE_COL = CHARGER_FEATURES.index("node_id")
+
+
+def _zero_columns(tensor: torch.Tensor, indices: tuple[int, ...]) -> torch.Tensor:
+    if not indices:
+        return tensor
+    out = tensor.clone()
+    out[..., indices] = 0.0
+    return out
+
+
+def _identity_relation_edges(
+    tensors: CanonicalTensors,
+    dtype: torch.dtype,
+) -> dict[tuple[str, str], torch.Tensor]:
+    """Build 4 binary identity-relation channels from exact ID equality only."""
+    truck_curr = tensors.nodes["truck"][..., _TRUCK_CURR_COL]
+    truck_dest = tensors.nodes["truck"][..., _TRUCK_DEST_COL]
+    cust_node = tensors.nodes["customer"][..., _CUST_NODE_COL]
+    cust_claimed = tensors.nodes["customer"][..., _CUST_CLAIMED_COL]
+    cust_preassign = tensors.nodes["customer"][..., _CUST_PREASSIGN_COL]
+    chg_node = tensors.nodes["charger"][..., _CHG_NODE_COL]
+
+    node_ids = {"truck": truck_curr, "customer": cust_node, "charger": chg_node}
+    n_trucks = truck_curr.shape[1]
+    truck_slots = torch.arange(n_trucks, device=truck_curr.device, dtype=truck_curr.dtype).view(
+        1, n_trucks, 1
+    )
+
+    edges: dict[tuple[str, str], torch.Tensor] = {}
+    for relation in RELATION_TYPES:
+        source, target = relation
+        src_id = node_ids[source].unsqueeze(2)
+        dst_id = node_ids[target].unsqueeze(1)
+        co_located = (src_id == dst_id) & (src_id >= 0.0) & (dst_id >= 0.0)
+
+        zeros = torch.zeros_like(co_located, dtype=torch.bool)
+        if relation in (("truck", "customer"), ("truck", "charger")):
+            dest_col = truck_dest.unsqueeze(2)
+            route_dest = (dest_col == dst_id) & (dest_col >= 0.0) & (dst_id >= 0.0)
+        elif relation in (("customer", "truck"), ("charger", "truck")):
+            dest_col = truck_dest.unsqueeze(1)
+            route_dest = (src_id == dest_col) & (src_id >= 0.0) & (dest_col >= 0.0)
+        else:
+            route_dest = zeros
+
+        if relation == ("truck", "customer"):
+            c_claim = cust_claimed.unsqueeze(1)
+            c_pre = cust_preassign.unsqueeze(1)
+            claimed_by = (c_claim == truck_slots) & (c_claim >= 0.0)
+            preassigned = (c_pre == truck_slots) & (c_pre >= 0.0)
+        elif relation == ("customer", "truck"):
+            c_claim = cust_claimed.unsqueeze(2)
+            c_pre = cust_preassign.unsqueeze(2)
+            t_slots = truck_slots.view(1, 1, n_trucks)
+            claimed_by = (c_claim == t_slots) & (c_claim >= 0.0)
+            preassigned = (c_pre == t_slots) & (c_pre >= 0.0)
+        else:
+            claimed_by = zeros
+            preassigned = zeros
+
+        stacked = torch.stack((co_located, route_dest, claimed_by, preassigned), dim=-1).to(
+            dtype=dtype
+        )
+        edges[relation] = stacked * tensors.pairwise_mask[relation].unsqueeze(-1)
+    return edges
+
+
+def _apply_id_free(
+    normalized: CanonicalTensors,
+    raw: CanonicalTensors,
+    *,
+    append_identity_edges: bool = True,
+) -> CanonicalTensors:
+    """Zero raw integer ID columns and optionally append identity-relation edge flags."""
+    nodes = {
+        node_type: _zero_columns(normalized.nodes[node_type], RAW_ID_NODE_INDICES[node_type])
+        * normalized.node_masks[node_type].unsqueeze(-1)
+        for node_type in NODE_TYPES
+    }
+    action = _zero_columns(normalized.action, RAW_ID_ACTION_INDICES) * normalized.action_padding_mask.unsqueeze(-1)
+    global_features = _zero_columns(normalized.global_features, RAW_ID_GLOBAL_INDICES)
+    if append_identity_edges:
+        id_edges = _identity_relation_edges(raw, dtype=normalized.action.dtype)
+        pairwise = {
+            relation: torch.cat((normalized.pairwise[relation], id_edges[relation]), dim=-1)
+            * normalized.pairwise_mask[relation].unsqueeze(-1)
+            for relation in RELATION_TYPES
+        }
+    else:
+        pairwise = normalized.pairwise
+    return CanonicalTensors(
+        nodes=nodes,
+        node_masks=normalized.node_masks,
+        action=action,
+        action_padding_mask=normalized.action_padding_mask,
+        pairwise=pairwise,
+        pairwise_mask=normalized.pairwise_mask,
+        global_features=global_features,
+    )
 
 
 class RunningStandardizer(nn.Module):
@@ -162,7 +293,14 @@ class _BaseStateEncoder(nn.Module):
 
     encoder_type: str
 
-    def __init__(self, shape: CanonicalShapeSpec, hidden_dim: int, output_dim: int):
+    def __init__(
+        self,
+        shape: CanonicalShapeSpec,
+        hidden_dim: int,
+        output_dim: int,
+        *,
+        id_free_features: bool = False,
+    ):
         super().__init__()
         for name, value in (("hidden_dim", hidden_dim), ("output_dim", output_dim)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -170,6 +308,7 @@ class _BaseStateEncoder(nn.Module):
         self.shape = shape
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim
+        self.id_free_features = bool(id_free_features)
         self.normalizer = CanonicalNormalizer()
 
     def observe(self, tensors: CanonicalTensors) -> None:
@@ -191,8 +330,9 @@ class FlatStateEncoder(_BaseStateEncoder):
         output_dim: int,
         *,
         num_layers: int = 2,
+        id_free_features: bool = False,
     ):
-        super().__init__(shape, hidden_dim, output_dim)
+        super().__init__(shape, hidden_dim, output_dim, id_free_features=id_free_features)
         if (
             isinstance(num_layers, bool)
             or not isinstance(num_layers, int)
@@ -207,6 +347,8 @@ class FlatStateEncoder(_BaseStateEncoder):
 
     def forward(self, tensors: CanonicalTensors) -> torch.Tensor:
         normalized = self.normalizer(tensors)
+        if self.id_free_features:
+            normalized = _apply_id_free(normalized, tensors, append_identity_edges=False)
         batch = normalized.batch_size
         blocks = [
             normalized.nodes[node_type].reshape(batch, -1) for node_type in NODE_TYPES
@@ -249,14 +391,16 @@ class DeepSetsStateEncoder(_BaseStateEncoder):
         output_dim: int,
         *,
         num_layers: int = 2,
+        id_free_features: bool = False,
     ):
-        super().__init__(shape, hidden_dim, output_dim)
+        super().__init__(shape, hidden_dim, output_dim, id_free_features=id_free_features)
         if (
             isinstance(num_layers, bool)
             or not isinstance(num_layers, int)
             or num_layers <= 0
         ):
             raise ValueError("num_layers must be a positive integer")
+        edge_dim = EDGE_FEATURE_DIM + (IDENTITY_EDGE_DIM if id_free_features else 0)
         self.node_encoders = nn.ModuleDict(
             {
                 node_type: _mlp(NODE_FEATURE_DIMS[node_type], hidden_dim, hidden_dim)
@@ -284,7 +428,7 @@ class DeepSetsStateEncoder(_BaseStateEncoder):
         self.relation_edge = nn.ModuleDict(
             {
                 _relation_key(relation): nn.Linear(
-                    EDGE_FEATURE_DIM, relation_dim, bias=False
+                    edge_dim, relation_dim, bias=False
                 )
                 for relation in RELATION_TYPES
             }
@@ -309,6 +453,8 @@ class DeepSetsStateEncoder(_BaseStateEncoder):
 
     def forward(self, tensors: CanonicalTensors) -> torch.Tensor:
         normalized = self.normalizer(tensors)
+        if self.id_free_features:
+            normalized = _apply_id_free(normalized, tensors, append_identity_edges=True)
         node_embeddings = {
             node_type: self.node_encoders[node_type](normalized.nodes[node_type])
             * normalized.node_masks[node_type].unsqueeze(-1)
@@ -468,14 +614,16 @@ class HeteroGraphStateEncoder(_BaseStateEncoder):
         *,
         num_layers: int = 2,
         nonlinear_edge_messages: bool = False,
+        id_free_features: bool = False,
     ):
-        super().__init__(shape, hidden_dim, output_dim)
+        super().__init__(shape, hidden_dim, output_dim, id_free_features=id_free_features)
         if (
             isinstance(num_layers, bool)
             or not isinstance(num_layers, int)
             or num_layers <= 0
         ):
             raise ValueError("num_layers must be a positive integer")
+        edge_dim = EDGE_FEATURE_DIM + (IDENTITY_EDGE_DIM if id_free_features else 0)
         self.input_projections = nn.ModuleDict(
             {
                 node_type: nn.Linear(NODE_FEATURE_DIMS[node_type], hidden_dim)
@@ -484,7 +632,9 @@ class HeteroGraphStateEncoder(_BaseStateEncoder):
         )
         self.layers = nn.ModuleList(
             _TypedMessagePassingLayer(
-                hidden_dim, nonlinear_edge_messages=nonlinear_edge_messages
+                hidden_dim,
+                nonlinear_edge_messages=nonlinear_edge_messages,
+                edge_dim=edge_dim,
             )
             for _ in range(num_layers)
         )
@@ -499,6 +649,8 @@ class HeteroGraphStateEncoder(_BaseStateEncoder):
 
     def forward(self, tensors: CanonicalTensors, *, return_nodes: bool = False):
         normalized = self.normalizer(tensors)
+        if self.id_free_features:
+            normalized = _apply_id_free(normalized, tensors, append_identity_edges=True)
         node_embeddings = {
             node_type: F.relu(
                 self.input_projections[node_type](normalized.nodes[node_type])
@@ -588,8 +740,9 @@ class AttentionStateEncoder(_BaseStateEncoder):
         *,
         num_layers: int = 2,
         num_heads: int = 4,
+        id_free_features: bool = False,
     ):
-        super().__init__(shape, hidden_dim, output_dim)
+        super().__init__(shape, hidden_dim, output_dim, id_free_features=id_free_features)
         if (
             isinstance(num_layers, bool)
             or not isinstance(num_layers, int)
@@ -598,6 +751,7 @@ class AttentionStateEncoder(_BaseStateEncoder):
             raise ValueError("num_layers must be a positive integer")
         if hidden_dim % num_heads != 0:
             raise ValueError("hidden_dim must be divisible by num_heads")
+        edge_dim = EDGE_FEATURE_DIM + (IDENTITY_EDGE_DIM if id_free_features else 0)
         self.num_heads = num_heads
         self.input_projections = nn.ModuleDict(
             {
@@ -614,7 +768,7 @@ class AttentionStateEncoder(_BaseStateEncoder):
         self.relation_bias = nn.ModuleDict(
             {
                 _relation_key(relation): nn.Linear(
-                    EDGE_FEATURE_DIM, num_heads, bias=False
+                    edge_dim, num_heads, bias=False
                 )
                 for relation in RELATION_TYPES
             }
@@ -632,19 +786,21 @@ class AttentionStateEncoder(_BaseStateEncoder):
             nn.ReLU(),
         )
 
-    def _offsets(self) -> dict[str, tuple[int, int]]:
-        limits = self.shape.node_limits
+    def _offsets(self, tensors: CanonicalTensors) -> dict[str, tuple[int, int]]:
         offsets: dict[str, tuple[int, int]] = {}
         start = 0
         for node_type in NODE_TYPES:
-            offsets[node_type] = (start, start + limits[node_type])
-            start += limits[node_type]
+            limit = int(tensors.nodes[node_type].shape[1])
+            offsets[node_type] = (start, start + limit)
+            start += limit
         return offsets
 
     def forward(self, tensors: CanonicalTensors) -> torch.Tensor:
         normalized = self.normalizer(tensors)
-        offsets = self._offsets()
-        total = sum(self.shape.node_limits[node_type] for node_type in NODE_TYPES)
+        if self.id_free_features:
+            normalized = _apply_id_free(normalized, tensors, append_identity_edges=True)
+        offsets = self._offsets(tensors)
+        total = sum(int(tensors.nodes[node_type].shape[1]) for node_type in NODE_TYPES)
         batch = normalized.batch_size
         device = normalized.global_features.device
 
@@ -714,6 +870,7 @@ def build_state_encoder(
     *,
     num_layers: int = 2,
     nonlinear_edge_messages: bool = False,
+    id_free_features: bool = False,
 ) -> _BaseStateEncoder:
     """Construct one of the three canonical state encoders."""
     if not isinstance(encoder_type, str):
@@ -730,7 +887,7 @@ def build_state_encoder(
             f"unknown state encoder {encoder_type!r}; expected one of "
             f"{STATE_ENCODER_TYPES}"
         )
-    options = {"num_layers": num_layers}
+    options = {"num_layers": num_layers, "id_free_features": id_free_features}
     if normalized == "hetero_graph":
         options["nonlinear_edge_messages"] = nonlinear_edge_messages
     elif nonlinear_edge_messages:

@@ -27,9 +27,9 @@
 \usepackage[numbers]{natbib}
 \usepackage{booktabs}
 \usepackage{caption} % optional, nicer captions
-\usepackage{siunitx} % optional, for aligned numbers
 \usepackage{array} % optional, custom column types
-\usepackage{tabularray}
+\usepackage{amsmath,amssymb,amsthm}
+\newtheorem{proposition}{Proposition}
 
 % \usepackage{subcaption}
 \usepackage[caption=false]{subfig}
@@ -48,6 +48,25 @@
     bookmarksopen = true,
     filecolor=cyan
 }
+
+\newif\ifshowchanges
+\showchangestrue % Set \showchangesfalse for clean camera-ready PDF
+
+\ifshowchanges
+  \colorlet{revcolor}{red}
+  \DeclareRobustCommand{\rev}[1]{%
+    {\color{revcolor}\hypersetup{citecolor=revcolor,linkcolor=revcolor,urlcolor=revcolor}#1}}
+  \newenvironment{revblock}{%
+    \par\begingroup\color{revcolor}\hypersetup{citecolor=revcolor,linkcolor=revcolor,urlcolor=revcolor}%
+  }{\par\endgroup}
+  \DeclareRobustCommand{\revmath}[1]{{\color{revcolor}#1}}
+  \newenvironment{revfloat}{\begingroup\color{revcolor}\colorlet{scolor}{revcolor}\hypersetup{citecolor=revcolor,linkcolor=revcolor,urlcolor=revcolor}}{\endgroup}
+\else
+  \DeclareRobustCommand{\rev}[1]{#1}
+  \newenvironment{revblock}{}{}
+  \DeclareRobustCommand{\revmath}[1]{#1}
+  \newenvironment{revfloat}{}{}
+\fi
 
 \begin{document}
 \let\WriteBookmarks\relax
@@ -94,22 +113,27 @@
 %             country={United States of America}}
 
 \begin{abstract}
-Electric truck operations require routing decisions that remain feasible under limited battery range, long charging times, travel and energy consumption, and competition for shared charging infrastructure. These features make electric truck routing a coupled logistics and energy problem, limiting the practicality of heuristics-based methods and rendering them computationally infeasible at scale. This paper proposes a learning-based framework for the stochastic electric truck routing under charging constraints and operational uncertainty. The problem, solved by Reinforcement Learning, is formulated as an event-driven semi-Markov decision process with shared charging resources, stochastic travel and energy requirements, and realistic nonlinear fast-charging behavior. To support learning in this setting, a graph-based representation of system state and feasible decisions is introduced, together with a rule-based action mask that restricts policies to operationally admissible actions; thus, improving training efficiency. Building on this formulation, an event-driven simulation environment is developed that supports both Reinforcement Learning and benchmarking against heuristic and mathematical programming baselines. Computational experiments across a range of fleet sizes show that the proposed learning-based algorithm consistently outperforms baselines and attains performance close to optimization benchmarks in many settings, while preserving high success rates under charging congestion and uncertainty.
-
+\begin{revblock}
+Electric truck fleet operations require real-time routing and charging decisions under limited battery range, tapered fast-charging dynamics, stochastic travel times and energy consumption, and endogenous competition for shared charging ports. These features tightly couple vehicle dispatch and energy management, making myopic heuristics unreliable and mathematical optimization benchmarks intractable at scale. This paper formulates coupled electric truck routing and charging as a continuous-time, event-driven semi-Markov decision process (SMDP) with non-anticipative in-flight observations, autonomous constant-current/constant-voltage (CCCV) charging ODE integration, and endogenous first-come, first-served (FCFS) multi-server station queues. To solve the SMDP without node-ID memorization or fixed action vocabularies, we propose Entity-Linked Variable-Action GraphPPO (\emph{GraphPPO}), which encodes an ID-free heterogeneous state graph, initializes feasible action nodes with linked endpoint and active-truck embeddings, exchanges competitor context in linear time $O(|\mathcal{A}|)$ via a separated self-and-mean interaction head, and optimizes continuous-time exponential discounting ($e^{-\beta\tau_k}$) under an exact telescoping active-fleet-time reward. Analytical verification confirms that nominal deterministic instances match exhaustive enumeration on 30/30 test cases and quantifies up to 28.9\% max error from linear or 3-segment charging approximations at 350--750~kW. Across congested California multi-truck joint routing (Mode~I), large-fleet corridor dispatch up to 75 trucks (Mode~II), and zero-shot cross-region transfer to Texas (432 chargers) and the Pacific Northwest (323 chargers), \texttt{[PENDING: SLURM]} empirical evaluation compares strictly against CP-SAT, ALNS, rolling-horizon MPC, queue-aware heuristics, Attention-RL, and flat MaskPPO on schedule success rate and decomposed fleet operating hours while releasing an open-science Gymnasium benchmark.
+\end{revblock}
 \end{abstract}
 
 % \begin{graphicalabstract}
 % \includegraphics{figs/cas-grabs.pdf}
 % \end{graphicalabstract}
 
-% \begin{highlights}
-% \item Research highlights item 1
-% \item Research highlights item 2
-% \item Research highlights item 3
-% \end{highlights}
+\begin{highlights}
+\begin{revblock}
+\item Continuous-time SMDP unifies joint fleet eVRP, CCCV ODEs, and FCFS charger queues.
+\item Exact telescoping active-truck reward aligns RL returns with fleet operating hours.
+\item Entity-linked ID-free GraphPPO scores variable feasible actions in $O(|\mathcal{A}|)$ time.
+\item Non-anticipative in-flight observations ensure fair online baseline comparisons.
+\item \texttt{[PENDING: SLURM]} Zero-shot transfer validated across fleet sizes and US road networks.
+\end{revblock}
+\end{highlights}
 
 \begin{keywords}
-Reinforcement Learning \sep Electric Truck Routing  \sep Freight Transportation \sep Graph Neural Networks \sep Stochastic Optimization \sep Vehicle Routing
+Reinforcement Learning \sep Electric Truck Routing  \sep Freight Transportation \sep Graph Neural Networks \sep Stochastic Optimization \sep Vehicle Routing \sep \rev{Semi-Markov Decision Process}
 \end{keywords}
 
 
@@ -122,37 +146,21 @@ The electrification of transportation is transforming mobility and logistics sys
 This coupling becomes especially consequential in operational settings where routing decisions must be made dynamically and under uncertainty. In practice, electric truck operations are affected not only by travel distances and customer sequences, but also by charging timing, location, and duration~\cite {SPINELLI2026105480}. Public or shared charging stations may be capacity-constrained, subject to congestion, and used by multiple stakeholders, so a truck's feasible route depends in part on the behavior of other actors in the system. As a result, route feasibility and service performance are shaped jointly by battery state, charging availability, queueing delays, and stochastic travel and service conditions~\cite{KESKIN2021105060}. These features are amplified at the fleet level, where several trucks may compete for limited charging capacity~\cite{ev2gym} and where charging delays are endogenous rather than exogenously specified~\cite{WANG2025104932}. In such environments, methods for electric truck routing must do more than identify short paths, they must also support operationally feasible, time-sensitive decisions in systems where routing and charging are tightly interdependent.
 
 
-The electric truck fleet routing problem (eTFRP)~\cite{ziyan2025} has evolved rapidly from a niche extension of the traditional vehicle routing problem (VRP) and electric VRP (eVRP) into a distinct research stream centered on the operational realities of electrified freight systems~\cite{cataldo_2023}. Optimization-based methods provide the main analytical foundation by embedding charging decisions, uncertainty, and energy-feasibility constraints directly into mathematical models~\cite{ziyan2025}. This line includes stochastic formulations for routing with simplified charging curves~\cite{SPINELLI2026105480}, robust models for heavy-duty electric trucks under uncertain energy consumption~\cite{AMIRI2023109108}, and conic mixed-integer programs that capture richer physical drivers of energy use such as road conditions, vehicle dynamics, payload, and distance~\cite{WANG2024123407}. These approaches offer strong interpretability and disciplined feasibility control, but their computational requirement grows rapidly with fleet size, uncertainty, and modeling realism, often requiring decomposition or approximation to remain tractable~\cite{lara_electric_2020}. Metaheuristics offer a more scalable alternative by combining charging-aware route construction, local improvement, and repair mechanisms within flexible search procedures. Variable-neighborhood search~\cite{euchi_hybrid_2023}, memetic~\cite{dong_dynamic_2023}, and ant-colony-based methods~\cite{9409782} have shown that large instances can be handled more efficiently in practice, although their performance often depends on instance structure and parameter tuning and is harder to characterize systematically under uncertainty.
+The electric truck fleet routing problem (eTFRP)~\cite{ziyan2025} has evolved rapidly from a niche extension of the traditional vehicle routing problem (VRP) and electric VRP (eVRP)~\rev{\cite{schneider2014electric,keskin2016partial,montoya2017electric}} into a distinct research stream centered on the operational realities of electrified freight systems~\cite{cataldo_2023}. Optimization-based methods provide the main analytical foundation by embedding charging decisions, uncertainty, and energy-feasibility constraints directly into mathematical models~\cite{ziyan2025}\rev{~\cite{keskin2019electric,kullman2021electric}}. This line includes stochastic formulations for routing with simplified charging curves~\cite{SPINELLI2026105480}, robust models for heavy-duty electric trucks under uncertain energy consumption~\cite{AMIRI2023109108}, and conic mixed-integer programs that capture richer physical drivers of energy use such as road conditions, vehicle dynamics, payload, and distance~\cite{WANG2024123407}. These approaches offer strong interpretability and disciplined feasibility control, but their computational requirement grows rapidly with fleet size, uncertainty, and modeling realism, often requiring decomposition or approximation to remain tractable~\cite{lara_electric_2020}. Metaheuristics offer a more scalable alternative by combining charging-aware route construction, local improvement, and repair mechanisms within flexible search procedures. Variable-neighborhood search~\cite{euchi_hybrid_2023}, memetic~\cite{dong_dynamic_2023}, and ant-colony-based methods~\cite{9409782} have shown that large instances can be handled more efficiently in practice, although their performance often depends on instance structure and parameter tuning and is harder to characterize systematically under uncertainty.
 
-In parallel, Reinforcement Learning (RL) has emerged as a promising direction~\cite{evgnn} because it enables search across instances during training and enables rapid inference at deployment time~\citep{kool2018attention}. For classical routing problems, attention-based and transformer-style policies, together with improved rollout and symmetry-based training strategies, have demonstrated that learned policies can achieve strong performance without hand-crafted search rules~\citep{yang2025neural,Sym-NCO}. Recent studies have extended these ideas to charging-aware, stochastic, and safety-aware electric vehicle routing settings~\cite{BASSO2022102496}. However, much of this literature still remains closer to simple eVRP settings than to more realistic fleet-level electric truck operations with shared charging resources, traffic congestion, and truck-specific operational constraints~\citep{lin2025, TANG2023121711}. In addition, learning-based approaches rarely embed explicit feasibility control in the decision process, and comparisons across optimization, heuristic, and learning methods are often difficult to interpret because they rely on different assumptions about uncertainty, charging behavior, and temporal dynamics~\cite{lin2022}. These gaps motivate the need for a truck-oriented, learning-compatible framework that combines a realistic operational structure, feasibility-aware decision-making, and systematic benchmarking within a common evaluation pipeline.
+In parallel, Reinforcement Learning (RL) has emerged as a promising direction~\rev{\cite{evgnn,ulmer2020modeling}} because it enables search across instances during training and enables rapid inference at deployment time~\rev{\citep{kool2018attention,kwon2020pomo}}. For classical routing problems, attention-based and transformer-style policies, together with improved rollout and symmetry-based training strategies, have demonstrated that learned policies can achieve strong performance without hand-crafted search rules~\rev{\citep{yang2025neural,Sym-NCO,bogyrbayeva2023learning,aghazadeh2024drayq,mak2023fair}}. Recent studies have extended these ideas to charging-aware, stochastic, and safety-aware electric vehicle routing settings~\rev{\cite{BASSO2022102496,lin2021electric,lischka2026great}}. However, much of this literature \rev{still abstracts away real-time asynchronous fleet interactions—namely shared finite-port charger queues, tapered CCCV charging physics, non-anticipative stochastic travel/energy evolution, and continuous-time SMDP discounting—that govern heavy-duty electric freight operations}~\citep{lin2025, TANG2023121711}. In addition, learning-based approaches rarely embed explicit feasibility control \rev{over variable-cardinality candidate sets without sacrificing permutation invariance across entity IDs}, and comparisons across optimization, heuristic, and learning methods are often difficult to interpret because they rely on different assumptions about uncertainty, charging behavior, and temporal dynamics~\cite{lin2022}. These gaps motivate the need for a truck-oriented, learning-compatible framework that combines a realistic operational structure, feasibility-aware decision-making, and systematic benchmarking within a common evaluation pipeline.
 
-% These gaps point to a clear need for methods that retain the operational realism of electric truck routing while remaining scalable enough for repeated, time-sensitive decision making. In response, this paper develops a truck-oriented and learning-compatible framework for the eTFRP under charging constraints and uncertainty. We formulate the problem in a way that explicitly captures fleet-level interactions through shared charging infrastructure, stochastic travel and energy conditions, and realistic charging behavior, while preserving the structure needed for sequential decision making. On this basis, we introduce GraphPPO, a graph neural network (GNN)-based~\cite{kipf} RL approach that combines a structured state--action representation with an explicit state-based feasibility action mask, allowing routing and charging decisions to be learned without discarding the operational constraints that define the problem. To assess the advantages and the limitations of GraphPPO, we further place it within a common simulation and benchmarking environment that enables direct comparison with heuristic and optimization-based methods under consistent assumptions.
-
-% More specifically, the paper contributions can be summarized as follows:
-% \begin{itemize}
-%     \item Formulate the eVRP and eTFRP as event-driven semi-Markov decision problems with shared charging resources, stochastic travel and energy consumption, and realistic charging behavior, thereby moving beyond simplified single-vehicle eVRP abstractions toward a truck-oriented realistic operational setting.
-
-%     \item Introduce a graph-based state and action representation, together with a state-based action feasibility mask, that captures interactions among trucks, deliveries, and charging infrastructure while restricting decisions to operationally admissible actions.
-
-%     \item Propose {GraphPPO}, a graph-based actor--critic RL method that operates on the proposed formulation and is designed to learn routing and charging decisions under fleet-level coupling, uncertainty, and variable action spaces.    
-
-%     \item Develop a complete event-driven simulation and benchmarking simulator using real transportation networks from California, together with an extensive computational study, that evaluates not only the effectiveness of the proposed method but also its limits, including scalability relative to mathematical programming baselines and performance in settings where nonlinear charging curves and time-dependent effects weaken standard classical assumptions.
-% \end{itemize}
-
-These gaps point to a clear need for methods that retain the operational realism of electric truck routing while remaining scalable enough for repeated, time-sensitive decision making. In response, this paper develops a truck-oriented and learning-compatible framework\footnote{The project code will be open-sourced upon publication.}
-% \footnote{The project repository is available at \url{https://github.com/StavrosOrf/eTruckRouting}.}
-for the eTFRP under charging constraints and uncertainty. The problem is formulated to explicitly capture fleet-level interactions through shared charging infrastructure, stochastic travel and energy conditions, and realistic charging behavior, while preserving the structure needed for sequential decision-making. On this basis, Graph Proximal Policy Optimization (GraphPPO) is introduced as a graph neural network (GNN)-based~\cite{kipf} RL approach that combines a structured state--action representation with an explicit state-based feasibility action mask, allowing routing and charging decisions to be learned without discarding the operational constraints that define the problem. To assess both the strengths and the limitations of GraphPPO, a common simulation and benchmarking environment is further developed for direct comparison with heuristic and optimization-based methods under consistent assumptions. Across the main benchmark, the proposed method is shown to remain consistently close to the mathematical optimization benchmark over a broad range of fleet sizes, to outperform the other learning-based baselines in both solution quality and robustness, and to become particularly competitive in the largest and most congested settings. In the single-truck eVRP setting, near-optimal performance is also retained while requiring substantially less online computation than mathematical optimization.
+\begin{revblock}
+These gaps point to a clear methodological need: uniting continuous-time event-driven fleet operations with a permutation-invariant neural architecture that scales across problem sizes and road networks without solver retraining. In response, this paper develops an open-science modeling, learning, and benchmarking framework\footnote{The simulator, training pipeline, and benchmark configurations will be released publicly upon publication.} spanning two complementary operational regimes of electric truck routing under uncertainty: \textbf{Mode~I (Congested Joint Fleet eVRP)}, where a multi-truck fleet jointly assigns, sequences, and charges across unallocated customer demands under payload limits and scarce fast-charging ports; and \textbf{Mode~II (Large-Fleet Corridor Dispatch)}, where preassigned delivery corridors scale up to 75--100 trucks sharing regional charging stations. Both modes are formulated as a continuous-time semi-Markov decision process (SMDP)~\cite{puterman1994markov,bradtke1995reinforcement} with non-anticipative in-flight observations, autonomous CCCV charging ODE integration, and endogenous first-come, first-served (FCFS) multi-server queues. To solve this SMDP, we propose \emph{Entity-Linked Variable-Action GraphPPO} (GraphPPO), which builds an ID-free heterogeneous state graph, initializes feasible action nodes from linked endpoint and active-truck embeddings, exchanges competitor context in $O(|\mathcal{A}|)$ time, and learns with continuous-time exponential discounting ($e^{-\beta\tau_k}$) under an exact telescoping fleet active-time reward.
 
 More specifically, the paper's contributions can be summarized as follows:
 \begin{itemize}
-    \item The eVRP and eTFRP are formulated as event-driven semi-Markov decision processes with shared charging resources, stochastic travel and energy consumption, and realistic nonlinear charging behavior, thereby moving beyond simplified abstractions toward a truck-oriented operational setting compatible with sequential decision making under uncertainty.
-
-    \item A graph-based state and action representation is introduced together with a state-based action feasibility mask, so that interactions among trucks, deliveries, and charging infrastructure are encoded explicitly while decisions remain restricted to operationally admissible actions.
-
-    \item GraphPPO is proposed as a graph-based actor--critic RL method designed for routing and charging under fleet-level coupling, uncertainty, and variable action spaces. Across the main eTFRP benchmark, near-benchmark performance is maintained as problem size increases, while stronger reliability and scalability are obtained than with the generic PPO and MaskPPO baselines.
-
-    \item A complete event-driven simulation and benchmarking environment is developed using real transportation networks from California, together with an extensive computational study that evaluates scalability, robustness, and transferability relative to heuristic and mathematical programming baselines. The results show strong competitiveness in large congested fleet settings, near-optimal quality in the single-vehicle eVRP case, and meaningful zero-shot generalization across unseen problem configurations.
+    \item \textbf{(C1) Continuous-time SMDP with exact active-time telescoping.} We formulate coupled multi-truck routing and charging (Modes~I and~II) as an asynchronous event-driven SMDP under a non-anticipative filtration $\mathcal{F}_{t_k}$, integrating stochastic travel/energy/unloading, tapered CCCV charging ODEs, and endogenous FCFS station queues, and prove (Proposition~\ref{prop:telescoping}) that the incremental fleet active-time reward telescopes identically to total fleet operating hours.
+    \item \textbf{(C2) Entity-Linked, ID-free variable-action GraphPPO.} We design a heterogeneous graph actor--critic with strictly ID-free structural features and pairwise identity-relation edge channels, entity-linked action initialization, a linear-complexity $O(|\mathcal{A}|)$ self-and-mean action-interaction head, and continuous-time SMDP generalized advantage estimation (SMDP-GAE) over CSR variable-cardinality batches.
+    \item \textbf{(C3) Rigorous exact, analytical, and information-parity validation.} Using exhaustive enumeration across 30 small instances, we verify 30/30 exact agreement with our CP-SAT reference (and expose when per-truck single-stop MILP restrictions bind), quantify up to 28.9\% charging-time errors from linear/3-segment approximations versus CCCV ODE integration at 350--750~kW, and evaluate all learning and operations-research baselines (CP-SAT, ALNS, RoutingBlocks ALNS, MPC, heuristics, Attention-RL, flat MaskPPO) under strict non-anticipative information parity on operational metrics.
+    \item \textbf{(C4) Open-science simulator and cross-scale/cross-region generalization.} \texttt{[PENDING: SLURM]} We evaluate Mode~I congested joint fleets, 5-arm architectural/SMDP ablations, Mode~II scaling from 1 to 75+ trucks, and zero-shot cross-region transfer from California to Texas (432 chargers) and the Pacific Northwest (323 chargers).
 \end{itemize}
+\end{revblock}
 
 
 
@@ -162,13 +170,14 @@ The eTFRP introduces routing challenges beyond the classical VRP. In addition to
 % Iterated Local Search (ILS)
 
 \begin{table*}
+\begin{revfloat}
 \scriptsize
 \centering
 \setlength{\tabcolsep}{4pt}
 \renewcommand{\arraystretch}{1.15}
 \caption{Overview of representative studies on eVRP and eTFRP. The table compares prior work by problem variant, modeled uncertainty, method family, and key operational realism. ``---'' indicates that the corresponding aspect was not considered in the study. TW refers to the time-window variants of the VRP problem, and TSP to the traveling salesman problem.}
 \label{tab:taxonomy}
-\begin{tabular}{p{0.5cm}p{1.8cm}p{3.0cm}p{2.5cm}p{7cm}}
+\begin{tabular}{p{1.2cm}p{2.0cm}p{2.8cm}p{2.6cm}p{6.6cm}}
 \toprule
 \textbf{Ref.} &
 \textbf{Problem variant} &
@@ -179,6 +188,42 @@ The eTFRP introduces routing challenges beyond the classical VRP. In addition to
 
 
 % non stochastic truck routing
+\cite{schneider2014electric} &
+eVRP-TW &
+--- &
+MILP / VNS--TS &
+Station visits with battery and capacity limits \\
+
+\cite{keskin2016partial} &
+eVRP-TW &
+--- &
+MILP / ALNS &
+Partial recharging strategies at stations \\
+
+\cite{montoya2017electric} &
+eVRP-NL &
+--- &
+MILP / ILS--HC &
+Piecewise-linear concave nonlinear charging \\
+
+\cite{keskin2019electric} &
+eVRP-TW &
+Time-dep. wait &
+MILP / ALNS &
+Time-dependent queueing delays at stations \\
+
+\cite{kullman2021electric} &
+eVRP-PC &
+Station occupancy &
+Dynamic Policy (MDP) &
+Dynamic public charging queues and recourse \\
+
+\cite{lin2021electric} &
+eVRP &
+--- &
+MILP / Routing &
+Charging/discharging under time-varying tariffs \\
+
 \cite{BRAGIN2024104494} &
 eTFRP &
 --- &
@@ -243,14 +288,11 @@ eTFRP &
 Metaheuristic (ACO) &
 Bilevel: routing + charging repair \\
 
-
-
 \cite{https://doi.org/10.1155/2021/6635749} &
 Dynamic eVRP &
 --- &
 Metaheuristic (Mem.) &
 Adaptive local search + random immigrants \\
-
 
 \cite{https://doi.org/10.1049/pel2.12555} &
 eVRP &
@@ -260,13 +302,35 @@ Battery + charging schedule + service constraints \\
 
 \midrule
 %  RL
-\cite{kool2018attention} &
+\cite{kool2018attention,kwon2020pomo} &
 TSP/VRP &
 --- &
-RL&
-Attention-based policy \\
+RL &
+Attention-based policy / symmetry rollouts \\
 
+\cite{mak2023fair} &
+Collab. VRP &
+--- &
+Multi-agent RL &
+Joint route allocation and fair gain sharing \\
 
+\cite{bogyrbayeva2023learning} &
+TSP-Drone &
+--- &
+RL &
+End-to-end truck--drone route coordination \\
+
+\cite{aghazadeh2024drayq} &
+Drayage Reposit. &
+Demand arrivals &
+RL (DQN/Actor--Critic) &
+Event-driven trailer repositioning under stochasticity \\
+
+\cite{lischka2026great} &
+eVRP &
+--- &
+RL (Edge-Atten. GNN) &
+Asymmetric non-Euclidean edge-space routing \\
 
 \cite{BASSO2022102496} &
 Dynamic-eVRP &
@@ -274,10 +338,8 @@ Energy consumption &
 Safe RL &
 Risk-aware routing; offline Monte Carlo \\
 
-
-
 \cite{lin2025} &
-eVRP&
+eVRP &
 --- &
 RL (Q-Learning) &
 Time aspect noted \\
@@ -285,7 +347,7 @@ Time aspect noted \\
 \cite{TANG2023121711} &
 eVRP &
 --- &
-RL (Q-Learning)&
+RL (Q-Learning) &
 Dynamics + road + charging losses \\
 
 \cite{lin2022} &
@@ -327,27 +389,28 @@ Agent interactions; grid/power-network aspect \\
 \cite{ALQAHTANI2022122626} &
 eVRP &
 Energy consumption &
-RL&
+RL &
 Dispatch across locations; energy-delivery framing \\
 
 \midrule
 \textbf{Ours} &
-eVRP \& eTFRP &
-Energy consumption, traffic, and charger queue &
-RL (PPO) + GNN &
-Charging curve, traffic congestion, asymmetric transportation graph,  \\
+Mode~I \& II eTFRP &
+Travel time, energy, unloading, and FCFS queues &
+Continuous-Time SMDP + GraphPPO &
+ID-free entity-linked GNN, CCCV ODE, FCFS queues, zero-shot transfer \\
 
 \bottomrule
 \end{tabular}
+\end{revfloat}
 \end{table*}
 
 
 
 \subsection{Classic Optimization Approaches}
 
-Optimization-based approaches form the analytical backbone of electric truck routing by embedding charging decisions, uncertainty, and energy-feasibility constraints directly into mathematical formulations. A common objective in this direction is to preserve operational realism by explicitly coupling routing and charging, often at the expense of computational tractability. Stochastic formulations illustrate this direction by separating route design from charging recourse under uncertainty. For example, \cite{SPINELLI2026105480} models customer sequencing in a first stage and charging decisions in a second stage to minimize expected route duration. Robust optimization provides a complementary perspective for freight applications, where battery depletion is operationally unacceptable, as shown by \cite{AMIRI2023109108} for heavy-duty electric trucks under uncertain energy consumption. Conic and mixed-integer formulations further increase modeling fidelity by incorporating realistic energy-consumption drivers such as road conditions, vehicle dynamics, payload, and distance~\citep{WANG2024123407}. Although these models offer strong interpretability and disciplined feasibility control, their execution time grows rapidly with fleet size, uncertainty, and physical realism, motivating decomposition~\citep{ziyan2025} and approximation~\cite{lara_electric_2020} techniques to improve scalability in multistage settings using Stochastic Dual Dynamic Programming (SDDP). 
+Optimization-based approaches form the analytical backbone of electric truck routing by embedding charging decisions, uncertainty, and energy-feasibility constraints directly into mathematical formulations\rev{~\cite{schneider2014electric,keskin2016partial,lin2021electric}}. \rev{Early MILP models establish partial recharging and piecewise-linear concave charging functions~\cite{montoya2017electric}, while subsequent extensions incorporate time-dependent waiting times~\cite{keskin2019electric} and Markov decision process (MDP) policies for public charging station queues~\cite{kullman2021electric}.} A common objective in this direction is to preserve operational realism by explicitly coupling routing and charging, often at the expense of computational tractability\rev{~\cite{BRAGIN2024104494,WANG2025104932}}. Stochastic formulations illustrate this direction by separating route design from charging recourse under uncertainty. For example, \cite{SPINELLI2026105480} models customer sequencing in a first stage and charging decisions in a second stage to minimize expected route duration. Robust optimization provides a complementary perspective for freight applications, where battery depletion is operationally unacceptable, as shown by \cite{AMIRI2023109108} for heavy-duty electric trucks under uncertain energy consumption. Conic and mixed-integer formulations further increase modeling fidelity by incorporating realistic energy-consumption drivers such as road conditions, vehicle dynamics, payload, and distance~\citep{WANG2024123407}. Although these models offer strong interpretability and disciplined feasibility control, their execution time grows rapidly with fleet size, uncertainty, and physical realism, motivating decomposition~\citep{ziyan2025} and approximation~\cite{lara_electric_2020} techniques to improve scalability in multistage settings using Stochastic Dual Dynamic Programming (SDDP). 
 % Overall, optimization-based methods provide a principled foundation for electric truck routing, but their cost can become prohibitive when large fleets, detailed physics, or real-time decisions are involved.
-Optimization-based methods provide a principled foundation for eTFRP, but their computational cost can become prohibitive when large fleets, detailed charging behavior, and uncertainty must be modeled jointly. In contrast, our approach preserves these operational interactions in a learning-compatible formulation that supports faster decision-making and direct comparison with optimization baselines within a common simulation setting.
+Optimization-based methods provide a principled foundation for eTFRP, but their computational cost can become prohibitive when large fleets, detailed charging behavior, and uncertainty must be modeled jointly. In contrast, our approach preserves these operational interactions in a learning-compatible \rev{SMDP} formulation that supports faster decision-making and direct comparison with optimization baselines within a common simulation setting.
 
 
 \subsection{Metaheuristic and Population-Based Approaches}
@@ -361,84 +424,16 @@ Here, the research progress on RL-based routing is split into advances in classi
 
 \subsubsection{RL for classical routing problems}
 
-Recent progress in RL for routing has been driven by learned heuristics that enable combinatorial search across instances and fast decision-making at deployment time, both of which are essential for freight operations that require frequent replanning. A central paradigm is the constructive encoder--decoder policy, in which routes are built sequentially using attention mechanisms. The attention model of \cite{kool2018attention} demonstrated that such policies can achieve strong performance with policy-gradient training and rollout-based baselines, while related work showed that a single policy can learn near-optimal routing decisions over broad instance distributions using only reward signals and feasibility rules \citep{NEURIPS2018_9fb4651c}. Subsequent research has focused on improving training stability and generalization through diverse rollouts and symmetry-aware regularization, leveraging the invariances of routing problems to improve robustness beyond the training distribution \citep{Sym-NCO}. Beyond constructive policies, learning-to-search approaches have sought to emulate classical improvement heuristics by learning local search moves directly; for example, \cite{NEURIPS2023_9bae70d3} learns flexible transformations and uses guided exploration to navigate complex search spaces. More broadly, these studies show that RL can serve as an effective framework for routing, particularly when fast inference and repeated decision-making are required.
+Recent progress in RL for routing has been driven by learned heuristics that enable combinatorial search across instances and fast decision-making at deployment time, both of which are essential for freight operations that require frequent replanning\rev{~\cite{ulmer2020modeling}}. A central paradigm is the constructive encoder--decoder policy, in which routes are built sequentially using attention mechanisms. The attention model of \cite{kool2018attention} \rev{demonstrates} that such policies can achieve strong performance with policy-gradient training and rollout-based baselines, \rev{which POMO~\cite{kwon2020pomo} further strengthens via multi-start symmetry rollouts,} while related work showed that a single policy can learn near-optimal routing decisions over broad instance distributions using only reward signals and feasibility rules \citep{NEURIPS2018_9fb4651c}. Subsequent research has focused on improving training stability and generalization through diverse rollouts and symmetry-aware regularization, leveraging the invariances of routing problems to improve robustness beyond the training distribution \citep{Sym-NCO}. \rev{Recent transportation-focused DRL studies extend this paradigm to fair collaborative carrier routing via multi-agent coalitional bargaining~\cite{mak2023fair}, truck--drone routing coordination~\cite{bogyrbayeva2023learning}, and event-driven freight drayage trailer repositioning~\cite{aghazadeh2024drayq}.} Beyond constructive policies, learning-to-search approaches have sought to emulate classical improvement heuristics by learning local search moves directly; for example, \cite{NEURIPS2023_9bae70d3} learns flexible transformations and uses guided exploration to navigate complex search spaces. More broadly, these studies show that RL can serve as an effective framework for routing, particularly when fast inference and repeated decision-making are required.
 
 
 \subsubsection{RL for electric vehicle routing}
 
-Building on advances in learning-based routing, recent studies have extended RL to settings where routing decisions must remain energy-feasible and explicitly account for charging actions. One stream adapts constructive attention-based policies to eVRP variants, such as eVRP-TW (with Time-Windows), demonstrating that end-to-end neural policies can handle charging and time-window constraints with competitive performance on benchmark instances \citep{lin2025,10608117}. A second stream increases modeling realism by incorporating vehicle dynamics, road conditions, and charging losses into the learning process through transformer-based or attention-enhanced architectures tailored to eVRP settings \citep{TANG2023121711,11016767}. A third stream focuses on uncertainty and safety, which are especially important in electric freight because battery depletion carries substantial operational risk; for example, safe RL formulations have been proposed for dynamic stochastic settings with uncertain demand and energy consumption \citep{BASSO2022102496}. Hybrid and multi-agent approaches further broaden the design space by combining RL with heuristic selection, charging-repair mechanisms, or explicit modeling of agent interactions and grid-related considerations \citep{lin2022,10310266,ALQAHTANI2022122626}. 
+Building on advances in learning-based routing, recent studies have extended RL to settings where routing decisions must remain energy-feasible and explicitly account for charging actions. One stream adapts constructive attention-based policies to eVRP variants, such as eVRP-TW (with Time-Windows), demonstrating that end-to-end neural policies can handle charging and time-window constraints with competitive performance on benchmark instances \citep{lin2025,10608117}. A second stream increases modeling realism by incorporating vehicle dynamics, road conditions, and charging losses into the learning process through transformer-based or attention-enhanced architectures tailored to eVRP settings \citep{TANG2023121711,11016767}. \rev{Most closely related in graph architecture, Lischka et al.~\cite{lischka2026great} propose GREAT, an edge-attention GNN operating on asymmetric non-Euclidean eVRP edge costs; however, GREAT targets single-route deterministic node sequencing rather than asynchronous multi-truck fleet dispatch.} A third stream focuses on uncertainty and safety, which are especially important in electric freight because battery depletion carries substantial operational risk; for example, safe RL formulations have been proposed for dynamic stochastic settings with uncertain demand and energy consumption \citep{BASSO2022102496}. Hybrid and multi-agent approaches further broaden the design space by combining RL with heuristic selection, charging-repair mechanisms, or explicit modeling of agent interactions and grid-related considerations \citep{lin2022,10310266,ALQAHTANI2022122626}. 
 
-Overall, RL-based electric vehicle routing research has developed rapidly, but most existing methods address only part of the problem addressed here. Prior studies typically focus on single-vehicle or unrealistic eVRP settings, simplified charging assumptions, or isolated aspects such as safety, heuristic selection, or multi-agent coordination. By contrast, the proposed method is designed for fleet-level electric truck routing with shared charging resources, combines explicit feasibility-aware action selection with a graph-based learning architecture, and evaluates these decisions under uncertainty within a common benchmarking environment that also includes heuristic and optimization baselines.
-
-% \subsubsection{classic optimization approaches for eVRP}
-% % classic optimization appraoches for eVRP
-
-% \cite{SPINELLI2026105480} as a two-stage stochastic mixed-integer second-order cone model, where the first stage determines the sequences of customers to be visited, and the second stage incorporates charging activities. The objective is to minimize the expected total duration of the routes, composed by travel times and recharging operations
-
-% \cite{AMIRI2023109108} Introduces a new robust mathematical model for the eVRP with Heavy-duty Battery Electric Trucks to handle the energy consumption uncertainty in the short-haul delivery problems
-
-% \cite{WANG2024123407} ropose an energy consumption model that accounts for realistic driving dynamics, road conditions, weight, and distances. Integrating this model into the routing problem, we address energy consumption uncertainty using second-order cone mixed-integer programming
-
-% \cite{ziyan2025} 
-
-% \cite{lara_electric_2020} address the long-term planning of electric power infrastructure under uncertainty. We propose a Multistage Stochastic Mixed-integer Programming formulation that optimizes the generation expansion to meet the projected electricity demand over multiple years while considering detailed operational constraints, intermittency of renewable generation, power flow between regions, storage options, and multiscale representation of uncertainty (strategic and operational). To be able to solve this large-scale model, which grows exponentially with the number of stages in the scenario tree, we decompose the problem using Stochastic Dual Dynamic Integer Programming (SDDiP)
-
-% \subsubsection{metaheuristic for eVRP}
-% \cite{https://doi.org/10.1049/pel2.12555} rovides a Bat optimisation technique to reduce trip time and costs while taking into account customer service requests and EV charging schedules. Taking into account battery capacity, charging duration, and delivery/pickup needs
-% \cite{euchi_hybrid_2023} Hybrid Variable Neighbourhood Search (HVNS)” is proposed to solve the CE-VRP. The results provide indications on the ideal size of the fleet, and on the total distance traveled while minimizing the associated costs. 
-
-% \cite{https://doi.org/10.1155/2021/6635749} proposes an adaptive memetic algorithm, where a special encoding strategy, an adaptive local search operator, and an economical random immigrant scheme are employed in the framework of evolutionary algorithm, to solve DEVRP efficiently.
-
-% \cite{9409782} propose a novel bilevel ant colony optimization
-% algorithm in this article, which divides CEVRP into two levels
-% of subproblem: 1) capacitated VRP and 2) fixed route vehicle
-% charging problem. For the upper level subproblem, the electricity constraint is ignored and an order-first split-second max–min
-% ant system algorithm is designed to generate routes that fulfill the
-% demands of customers. For the lower level subproblem, a new
-% effective heuristic is designed to decide the charging schedule
-% in the generated routes to satisfy the electricity constraint.
-
-% \cite{dong_dynamic_2023} a dynamic eVRP (DEVRP) with mid-route recharging and new demand arrival is investigated in this study. A mathematical model considering both recharging and routing decision-makings is developed, and then an improved memetic algorithm (IMA) with adaptive local search and economical random immigrant strategy is proposed
-
-
-% \subsubsection{RL for VRP papers}
-% \cite{kool2018attention}  propose a model based on attention layers with benefits over the Pointer Network and we show how to train this model using REINFORCE with a simple baseline based on a deterministic greedy rollout, which we find is more efficient than using a value function. We significantly improve over recent learned heuristics for the Travelling Salesman Problem (TSP), getting close to optimal results for problems up to 100 nodes.
-
-% \cite{NEURIPS2018_9fb4651c} single policy model that finds near-optimal solutions for a broad range of problem instances of similar size, only by observing the reward signals and following feasibility rules.
-
-% \cite{Sym-NCO}  We introduce Policy Optimization with Multiple Optima (POMO), an end-to-end approach for building such a heuristic solver. POMO is applicable to a wide range of CO problems. It is designed to exploit the symmetries in the representation of a CO solution. POMO uses a modified REINFORCE algorithm that forces diverse rollouts towards all optimal solutions. Empirically, the low-variance baseline of POMO makes RL training fast and stable, and it is more resistant to local minima compared to previous approaches.
-% \cite{NEURIPS2022_0cddb777} *extension of previous* Sym-NCO, which is a regularizer-based training scheme that leverages universal symmetricities in various CO problems and solutions. Leveraging symmetries such as rotational and reflectional invariance can greatly improve the generalization capability of DRL-NCO because it allows the learned solver to exploit the commonly shared symmetries in the same CO problem class.
-
-% \cite{NEURIPS2023_9bae70d3} Neural k-Opt (NeuOpt), a novel learning-to-search (L2S) solver for routing problems. It learns to perform flexible k-opt exchanges based on a tailored action factorization method and a customized recurrent dual-stream decoder. As a pioneering work to circumvent the pure feasibility masking scheme and enable the autonomous exploration of both feasible and infeasible regions, we then propose the Guided Infeasible Region Exploration (GIRE) scheme, which supplements the NeuOpt policy network with feasibility-related features and leverages reward shaping to steer reinforcement learning more effectively.
-
-% \cite{yang2025neural} The Time-Dependent Traveling Salesman Problem (TDTSP) extends the classical TSP by allowing dynamic edge weights that vary with departure time, reflecting real-world scenarios such as transportation networks, where travel times fluctuate due to congestion patterns. TDTSP violates symmetry, triangle inequality, and cyclic invariance properties of classical TSP, creating unique computational challenges. In this paper, we propose a neural model that extends MatNet from static asymmetric TSP to time-dependent settings by using an adjacency tensor to capture temporal variations, followed by a time-aware decoder. Our architecture addresses the unique challenge of asymmetry and triangle inequality violations that change dynamically over time.
-
-% \cite{XIAO2026104632} The Vehicle Routing Problem with Route Balancing (VRPRB) is a multi-objective combinatorial optimization (MOCO) problem that aims to balance workload distribution while minimizing overall travel costs. Unlike traditional Vehicle Routing Problems (VRP), VRPRB introduces fleet size constraints to improve resource utilization and reduce operational costs. Existing deep reinforcement learning (DRL) approaches for VRP rarely address multi-objective optimization and often assume an unlimited fleet size, limiting their practical applicability. To address this issue, we propose an Equity Attention Model (E-AM), a problem-tailored DRL framework designed to generate Pareto-optimal solutions for VRPRB. Our E-AM formulates the problem as a sequential decision-making process, where each decision involves pairing a vehicle with a customer. E-AM is built on an attention-based architecture, incorporating a node encoder, a vehicle context encoder, and a decoder, with a hyper-network technique to efficiently handle multi-objective optimization.
-
-% \subsubsection{RL for eVRP papers}
-
-% \cite{lin2022} (combining metaheuristic and RL) a Q-learning-based hyper-heuristic (QHH) is proposed to solve the CEVRP. First, a novel initialization method is proposed to generate capacity-feasible solutions with potentially shorter routes. Second, a repair method is devised to insert proper charging stations into routes, generate feasible solutions, optimize visits to charging stations, and subsequently improve the solutions. Then, a diverse set of six common low-level heuristics (LLHs) and several local search methods are employed as fundamental components of the QHH algorithm. Meanwhile, Q-learning serves as a guiding high-level heuristic, dynamically selecting the appropriate LLHs in response to the evolutionary process
-
-% \cite{BASSO2022102496} introduces the Dynamic Stochastic Electric Vehicle Routing Problem (DS-eVRP). A Safe Reinforcement Learning method is proposed for solving the problem. The objective is to minimize
-% expected energy consumption in a safe way, which means also minimizing the risk of battery
-% depletion while en route by planning charging whenever necessary. The key idea is to learn
-% offline about the stochastic customer requests and energy consumption using Monte Carlo
-% simulations, to be able to plan the route predictively and safely online. (up to 30 customers)
-
-% \cite{lin2025} EV routing problem with time
-% windows (EVRPTW). In this paper, we propose an end-to-end
-% deep reinforcement learning framework to solve the EVRPTW.
-% In particular, we develop an attention model incorporating the
-% pointer network and a graph embedding layer to parameterize
-% a stochastic policy for solving the EVRPTW (REINFORCE, up to c100-s12-EV12)
-% \cite{10608117} This encoder-decoder architecture constitutes the policy network, which takes instances as input and produces solutions in an auto-regressive manner. The policy network is trained using REINFORCE with a baseline
-
-% \cite{TANG2023121711} incorporates several factors such as vehicle dynamics, road information, and charging losses. The problem is then reformulated as a Markov decision process and solved using a transformer-based DRL method. The policy network is designed following the Transformer structure, including an encoder, a feature embedding module, and a decoder, where the feature embedding module is added to provide contextual information.
-% \cite{11016767}  this article proposes an attention-enhanced DRL (AEDRL) method specifically designed for the eVRP
-
-% \cite{10310266} A multi-agent actor critic algorithm with embedded graph attention networks is proposed to optimize charging decision-making of EV drivers, which exploits the interactions between agents’ observations using graph attention networks. (Also considers the power network)
-% \cite{ALQAHTANI2022122626} proposes a reinforcement learning model to address the uncertainties in power supply and demand by dispatching a set of electric vehicles to supply energy to different consumers at different locations. 
-% \cite{S2026108928} Proximal Policy Optimization (PPO) to optimize EV routing, considering factors such as battery capacity,charging time, and travel duration.
+\begin{revblock}
+Overall, RL-based electric vehicle routing research has advanced rapidly, yet prior studies fall short of three operational requirements addressed jointly here: (i) coupling asynchronous continuous-time fleet execution with ODE-integrated CCCV curves and endogenous multi-server FCFS station queues in a formal SMDP; (ii) enforcing strictly non-anticipative observations ($\mathcal{F}_{t_k}$) without raw node-ID memorization so policies transfer zero-shot across fleet scales and road graphs; and (iii) benchmarking every learning and OR solver under identical physical dynamics and information parity on operational metrics rather than normalized surrogate rewards.
+\end{revblock}
 
 
 % \newpage
@@ -477,16 +472,14 @@ Each charging station $c\in\mathcal{C}$ is characterized by its peak charging po
         \label{fig:overview}
 \end{figure}
 
-The fleet consists of $I$ electric trucks indexed by $\mathcal{I}=\{1,\ldots,I\}$. Each truck $i \in \mathcal{I}$ has battery capacity $\overline{b}_i$ (kWh) and must maintain a minimum energy $\underline{b}_i$ (kWh) to avoid fully discharging and preserve operational safety margins. The initial battery energy of truck $i$ is denoted by $b_i^0$, with the starting value set either to full capacity or sampled from a distribution, depending on the experimental configuration. Each truck starts at a designated depot (or start) node $d_{i}^0\in\mathcal{V}$, which determines the route's initial location. It is possible that every truck starts from a different depot, mirroring the operation of real freight distribution networks~\cite{MOGALE2025111315}.
-
-Delivery points are specified as pre-assigned sets per truck. 
-For each truck $i\in\mathcal{I}$, the assigned delivery set is denoted by $\mathcal{D}_i=\{d_{i}^1,\ldots,d_{i}^{K_i}\}$, where $K_i$ is the number of deliveries assigned to truck $i$. In the fixed delivery order mode (sequential), each truck must serve these deliveries in the given order, whereas in the flexible mode (similar to classic eVRP), each truck may choose the order of the remaining deliveries in $\mathcal{D}_i$ to minimize travel time.
-Delivery sequences are validated to ensure that each path is feasible under conservative energy assumptions, which may require one or more intermediate charging stops. 
-
-The fixed delivery order in the eTFRP problem differs from that in standard single-vehicle eVRP formulations in two structurally important ways.
-First, deliveries are pre-assigned at the truck level (with either sequential or flexible ordering), shifting the operational burden toward energy-feasible execution rather than delivery-to-vehicle assignment. Additionally, in eTFRP, trucks are not necessarily required to return to the initial depot.
-Second, charging is a shared resource with finite simultaneous service capacity, so that charging delays depend on the joint behavior of the fleet and cannot be represented as exogenous constants.
-Figure~\ref{fig:overview} illustrates this distinction by contrasting the single-vehicle eVRP abstraction with a fleet-level setting in which interactions arise through shared charging infrastructure and associated congestion effects. 
+The fleet consists of $I$ electric trucks indexed by $\mathcal{I}=\{1,\ldots,I\}$. Each truck $i \in \mathcal{I}$ has battery capacity $\overline{b}_i$ (kWh) and must maintain a minimum energy $\underline{b}_i$ (kWh) to avoid fully discharging and preserve operational safety margins. The initial battery energy of truck $i$ is denoted by $b_i^0$, with the starting value set either to full capacity or sampled from a distribution, depending on the experimental configuration. \begin{revblock}
+Each truck starts at a depot node $d_i^0 \in \mathcal{D}_{\mathrm{depot}} \subset \mathcal{V}$ and must return to $d_i^0$ after completing its assigned freight service~\cite{MOGALE2025111315}. Depending on the operational regime, customer deliveries are structured in two modes sharing a single physical model:
+\begin{itemize}
+    \item \textbf{Mode~I (Joint Capacitated Fleet eVRP):} A shared customer pool $\mathcal{D}=\{1,\dots,D\}$ with node locations $v_d \in \mathcal{V}$ and freight demands $q_d > 0$ must be partitioned across the fleet, subject to truck payload capacities $\sum_{d\in\mathcal{S}_i} q_d \le Q_i$ and endogenous depot returns.
+    \item \textbf{Mode~II (Preassigned Corridor Dispatch):} Each truck $i\in\mathcal{I}$ executes a preassigned ordered delivery sequence $\mathcal{D}_i=(d_i^1,\dots,d_i^{K_i})$ satisfying $\sum_{k=1}^{K_i} q_{d_i^k} \le Q_i$, choosing intermediate charging stations and target SoC levels before returning to $d_i^0$.
+\end{itemize}
+In both modes, routes are validated under conservative energy assumptions and coupled through finite-capacity public charging stations, so waiting delays emerge endogenously from concurrent fleet decisions. Figure~\ref{fig:overview} contrasts classical single-vehicle eVRP planning against this coupled multi-truck setting.
+\end{revblock} 
 
 \subsubsection{Sources of Uncertainty}
 \label{sec:unc}
@@ -494,20 +487,19 @@ Figure~\ref{fig:overview} illustrates this distinction by contrasting the single
 Uncertainty enters the problem through exogenous stochasticity in travel times, energy consumption, and unloading durations~\cite{lombard2018modelling}. Travel time on an edge $(u,v)$ departing at time $t$ is modeled as a truncated Gaussian~\cite{RODRIGUES2018636},
 \begin{equation}
 \tilde{\tau}_{uv}(t) \sim \mathcal{N}\!\big(\tau_{uv},\sigma_{uv}^2(t)\big),
-% \qquad
-% \tilde{\tau}_{uv}(g)\in[0.85\,\tau_{uv},\,2.5\,\tau_{uv}],
+\revmath{\qquad \tilde{\tau}_{uv}(t)\in\big[\underline{\zeta}_{\tau}\tau_{uv},\,\overline{\zeta}_{\tau}\tau_{uv}\big]}
 \label{eq:unc_travel}
 \end{equation}
-where $\sigma_{uv}(t)$ increases during rush-hour periods based on the fraction of the journey interval overlapping rush windows, e.g., in the morning and evening.
-Stochastic energy consumption is correlated with traffic to reflect stop-and-go inefficiencies or other truck battery-related nonlinearities, using $\tilde{b}_{uv} = b_{uv}\,\xi_{uv}$. The coefficient $\xi_{uv}$ is defined as:
+where \rev{$\underline{\zeta}_\tau=0.85$ and $\overline{\zeta}_\tau=2.5$ enforce physically plausible bounds, and} $\sigma_{uv}(t)$ increases during rush-hour periods based on the fraction of the journey interval overlapping rush windows, e.g., in the morning and evening.
+Stochastic energy consumption is correlated with traffic to reflect stop-and-go inefficiencies or other truck battery-related nonlinearities, using \revmath{$\tilde{e}_{uv} = e_{uv}\,\xi_{uv}$}. The coefficient $\xi_{uv}$ is defined as:
 \begin{equation}
 \xi_{uv} =
 \operatorname{clip}\!\Big(
-1 + 0.5(\tilde{\tau}_{uv}/\tau_{uv}-1) + \varepsilon,\ \underline{\xi},\ \overline{\xi}
+\revmath{1 + 0.5\big(\tilde{\tau}_{uv}(t)/\tau_{uv}-1\big) + \varepsilon_{uv}},\ \underline{\xi},\ \overline{\xi}
 \Big),
 \label{eq:unc_energy}
 \end{equation}
-with $\varepsilon$ representing additional noise and clipping bounds $[\underline\xi,\overline\xi]$ that prevent unrealistic extreme traveling time values. 
+with \rev{$\varepsilon_{uv} \sim \mathcal{N}(0, 0.05^2)$} representing additional noise and clipping bounds \rev{$[\underline{\xi},\overline{\xi}] = [0.90, 1.20]$} that prevent unrealistic extreme \rev{energy multipliers}. 
 Unloading times at delivery nodes can also be stochastic (with realized time $\tilde{q}$), reflecting longer delays during business hours due to facility congestion and dock availability. In this setting, delivery points are assumed to be operational throughout the whole day.
 
 Another source of uncertainty is the endogenous congestion at charging stations. Even if exogenous variables were fixed, the waiting time experienced at a station depends on the arrival times and charging durations of other trucks, making queuing delays a coupled, fleet-level problem. In eTFRP, stations maintain first-come, first-served waitlists and admit trucks to charging ports only when capacity becomes available.
@@ -515,10 +507,10 @@ Another source of uncertainty is the endogenous congestion at charging stations.
 \subsubsection{Objective function and constraints}\label{sec:obj_constraints}
 
 eTFRP is a sequential decision-making problem that requires real-time decisions.
-At each decision step $t \in \mathcal{T}$, the operator selects the next action for the active truck, which can be navigating to a delivery location (the next stop in sequential delivery mode or any remaining stop in flexible mode), navigating to a charging station, or, if the truck is currently at a station with access to a charging port, selecting a charging duration $h\in\mathcal{H}$.
+At each decision step \rev{$k$} \rev{occurring at simulation time $t_k \in \mathcal{T}$}, the operator selects the next action for the active truck, which can be navigating to a delivery location (\rev{any remaining feasible customer in Mode~I, or} the next stop in \rev{Mode~II}), navigating to a charging station, \rev{returning to the depot once deliveries are complete, or, if the truck has accessed an available port at station $c$, selecting a target SoC $u \in \mathcal{U}_c$ (or charging duration $h\in\mathcal{H}$ in fixed-duration sensitivity runs)}.
 
 Let $\tilde{\tau}^{(i)}_{k}$ denote the realized travel time for the $k$-th travel segment of truck $i$, let $h^{(i)}_{k}$ denote the duration of its $k$-th charging session, let $w^{(i)}_{k}$ denote the waiting time incurred before that charging session due to the congestion at the selected station, and let $\tilde{q}^{(i)}_{k}$ denote the realized unloading time for its $k$-th served delivery. 
-The objective is to design a policy $\pi$ that minimizes the expected total time required for the whole fleet to complete all assigned deliveries, formally defined as:
+The objective is to design a \rev{non-anticipative} policy $\pi$ that minimizes the expected total \rev{fleet operating} time required for the whole fleet to complete all assigned deliveries \rev{and return to depots}, formally defined as:
 \begin{align}
 \min_{\pi}\quad
 & \mathbb{E}\!\left[\sum_{i\in\mathcal{I}}
@@ -537,26 +529,31 @@ The objective is to design a policy $\pi$ that minimizes the expected total time
 & \underline{b}_i \le b_i(t) \le \overline{b}_i && \forall i\in\mathcal{I}, \ \forall t \in \mathcal{T},
 \label{eq:con_battery_bounds}
 \\
-& \alpha\cdot e_{n_i(t),v} < b_i(t) && \forall i\in\mathcal{I},\ \forall t \in \mathcal{T},
+& \revmath{b_i(t) - \alpha\cdot e_{n_i(t),v} \ge \underline{b}_i} && \forall i\in\mathcal{I},\ \forall t \in \mathcal{T},
 | \; i\mapsto \text{navigates}(v),
 \label{eq:con_energy_headroom}
 \\
 & b_i\!\left(t+\tilde{\tau}_{n_i(t),v}\right)= b_i(t)-\tilde{e}_{n_i(t),v} && \forall i\in\mathcal{I},\ \forall t \in \mathcal{T}\ | \; i\mapsto \text{navigates}(v),
 \label{eq:con_energy_update_travel}
 \\
-& b_i(t+h_k^{(i)})=\min\!\Big\{\overline{b}_i,\ b_i(t)+ \int_{t}^{t+h}\eta_c \cdot P_c\!\left(\frac{b_i(t)}{\overline{b}_i}\right)\, dt,\Big\} && \forall i\in\mathcal{I},\ \forall t \in \mathcal{T}\ | \; i\mapsto \text{charges}(c,h),
+& \revmath{\frac{db_i(s)}{ds}=\eta_c\,P_c\!\left(\frac{b_i(s)}{\overline{b}_i}\right),\quad s\in[t,\,t+h_k^{(i)}], \quad b_i\big(t+h_k^{(i)}\big)=u_k^{(i)}\overline{b}_i} && \revmath{\forall i\in\mathcal{I}\ | \; i\mapsto \text{charges}(c,u_k^{(i)}),}
 \label{eq:con_energy_update_charge}
 \\
-& |\mathcal{M}_c(t)| \le \kappa_c && \forall c\in\mathcal{C}, \ \forall t \in \mathcal{T}.
+& |\mathcal{M}_c(t)| \le \kappa_c && \forall c\in\mathcal{C}, \ \forall t \in \mathcal{T}\revmath{,}
 \label{eq:con_ports}
+\\
+& \revmath{\sum_{d\in\mathcal{D}_i^{\mathrm{done}}} q_d \le Q_i,\quad \bigsqcup_{i\in\mathcal{I}} \mathcal{D}_i^{\mathrm{done}} = \mathcal{D},\quad n_i(T_{\mathrm{end}}^{(i)}) = d_i^0} && \revmath{\forall i\in\mathcal{I},}
+\label{eq:con_service_depot}
+\\
+& \revmath{w_k^{(i)} = \max\!\big\{0,\ t_{\mathrm{port},c}^{\mathrm{free}}(t_{\mathrm{arr}}) - t_{\mathrm{arr}}\big\}} && \revmath{\text{under FCFS port admission at } c\in\mathcal{C}.}
+\label{eq:con_fcfs_queue}
 \end{align}
 Here $b_i(t)$ denotes the battery energy of truck $i$ at time $t$, $n_i(t)\in\mathcal{V}$ denotes its current location node, and $\mathcal{M}_c(t)\subseteq\mathcal{I}$ denotes the set of trucks occupying charging ports at station $c$ at time $t$. 
-Constraints~\eqref{eq:con_battery_bounds} and \eqref{eq:con_energy_headroom} enforce energy feasibility throughout the operational day. The battery bound in~\eqref{eq:con_battery_bounds} maintains a minimum buffer $\underline b_i$ and prevents exceeding capacity $\overline{b}_i$. In detail, constraint~\eqref{eq:con_energy_headroom} requires that any selected navigation action to a node $u$ is feasible under a safety multiplier $\alpha\ge 1$, which conservatively accounts for energy uncertainty. 
+Constraints~\eqref{eq:con_battery_bounds} and \eqref{eq:con_energy_headroom} enforce energy feasibility throughout the operational day. The battery bound in~\eqref{eq:con_battery_bounds} maintains a minimum buffer $\underline b_i$ and prevents exceeding capacity $\overline{b}_i$. In detail, constraint~\eqref{eq:con_energy_headroom} requires that any selected navigation action to a node \rev{$v$ leaves at least $\underline{b}_i$ remaining energy} under a safety multiplier $\alpha\ge 1$, which conservatively accounts for energy uncertainty. 
 The battery evolution is captured explicitly by~\eqref{eq:con_energy_update_travel} and \eqref{eq:con_energy_update_charge}.
-In~\eqref{eq:con_energy_update_travel}, $\tilde{e}_{uv}$ and $\tilde{\tau}_{uv}$ denote the realized energy consumption and travel time on edge $(u,v)$. In~\eqref{eq:con_energy_update_charge}, the function $P_c(\cdot)$ returns the energy added over duration $h$ at station $c$ given charging efficiency $\eta_c$ and the station-specific max charging power $\overline{p}_c$. Its explicit charging curve equation is specified in Section~\ref{sec:charging_model}.
+In~\eqref{eq:con_energy_update_travel}, $\tilde{e}_{uv}$ and $\tilde{\tau}_{uv}$ denote the realized energy consumption and travel time on edge $(u,v)$. In~\eqref{eq:con_energy_update_charge}, the function $P_c(\cdot)$ \rev{denotes} the \rev{instantaneous charging power (kW)} at station $c$ given charging efficiency $\eta_c$ and station-specific max charging power \rev{$\overline{p}_c$; integrating this autonomous ODE up to target SoC $u_k^{(i)}$ determines the session duration $h_k^{(i)}$ (or, in duration mode, integrates over a fixed duration $h$)}. Its explicit charging curve equation is specified in Section~\ref{sec:charging_model}.
 
-Constraint~\eqref{eq:con_ports} captures the coupling introduced by shared charging resources. In particular, \eqref{eq:con_ports} limits the number of trucks that can charge simultaneously at station $c$ and induces a first-come, first-served waiting time $w_k^{(i)}$ when a truck arrives while all $\kappa_c$ ports are occupied. 
-By doing that, the realized waiting terms $\{w_k^{(i)}\}$ in~\eqref{eq:obj_time} are determined by the interaction of simultaneous routing and charging decisions across the fleet.
+Constraint~\eqref{eq:con_ports} captures the coupling introduced by shared charging resources, \rev{while \eqref{eq:con_service_depot} enforces payload capacity, mandatory completion of every customer in $\mathcal{D}$, and depot return for all trucks by the horizon end. Constraint~\eqref{eq:con_fcfs_queue} states that the realized queue waiting time $w_k^{(i)}$ equals the delay between station arrival $t_{\mathrm{arr}}$ and the earliest port release time $t_{\mathrm{port},c}^{\mathrm{free}}(t_{\mathrm{arr}})$ under a strict FCFS station queue.} By doing that, the realized waiting terms $\{w_k^{(i)}\}$ in~\eqref{eq:obj_time} are determined by the interaction of simultaneous routing and charging decisions across the fleet.
 
 
 \subsection{Event-driven Simulation Environment}\label{sec:sim_env}
@@ -574,14 +571,14 @@ The simulator environment uses the Gymnasium API~\cite{brockman2016openai} and i
 \end{figure}
 
 Each truck transitions among a finite set of operational states that define when it can accept a new decision and when it is constrained by ongoing activities.
-In particular, a truck may be in the states: \texttt{Action\_Pending} (available to act), \texttt{Routing} (travel in progress), \texttt{Waiting\_on\_Charger\_Queue} (queued at a station), \texttt{Charging} (occupying a port), \texttt{Unloading} (service in progress), or \texttt{Terminated}, when all deliveries are complete or the truck is out of battery. 
-A decision must be made whenever a truck enters the \texttt{Action Pending} state, which occurs after completing a travel segment, finishing unloading at a delivery, or finishing (and vacating) a charging port. 
+In particular, a truck may be in the states: \rev{\texttt{ready}} (available to act), \rev{\texttt{routing}} (travel in progress), \rev{\texttt{waiting\_to\_charge}} (queued at a station), \rev{\texttt{charging}} (occupying a port), \rev{\texttt{unloading}} (service in progress), or \rev{\texttt{completed}/\texttt{failed}} when \rev{depot return is finished} or \rev{a} truck \rev{depletes its} battery. 
+A decision must be made whenever a truck enters the \rev{\texttt{ready}} state, which occurs after completing a travel segment, finishing unloading at a delivery, or finishing (and vacating) a charging port. 
 The resulting event-driven decision structure for each truck is summarized by the state machine in Figure~\ref{fig:truck_state_machine}.
 
 \subsubsection{Charging model}\label{sec:charging_model}
 The simulator implements a realistic battery charging model that better reflects DC fast charging than the linear models commonly used in the literature (e.g.,~\cite{BASSO2022102496,lin2022,11016767}).  
-During charging, the battery energy increases according to Equation \eqref{eq:con_energy_update_charge}.
-In detail, the function $P_c(\cdot)$ returns the net energy added over $[t,t+h]$ and, for DC fast charging, is designed to capture Constant Current--Constant Voltage (CCCV) dynamics through a state of charge (SoC)-dependent tapered power profile. Let $\overline{p}_c$ and $\underline{p}_c$ denote the station-specific peak and minimum charging powers, with SoC defined as $b/\overline{b}$ taking values in $[0,1]$. 
+During charging, the battery energy \rev{evolves} according to Equation \eqref{eq:con_energy_update_charge}.
+In detail, the function \rev{$P_c(\mathrm{SoC})$ specifies} the \rev{instantaneous power (kW)} for DC fast charging, designed to capture Constant Current--Constant Voltage (CCCV) dynamics through a state of charge (SoC)-dependent tapered power profile. Let $\overline{p}_c$ and $\underline{p}_c$ denote the station-specific peak and minimum charging powers, with SoC defined as $b/\overline{b}$ taking values in $[0,1]$. 
 The CCCV charging power is inspired by~\cite{10225616}, and is modeled as a piecewise function:
 \begin{equation}
 P_c(\text{SoC})=
@@ -594,13 +591,7 @@ P_c(\text{SoC})=
 \label{eq:cccv_profile}
 \end{equation}
 which produces a near-constant-power region at mid SoC and a taper at high SoC. 
-% Given the battery energy $b$ at time $t$, and a SoC trajectory SoC during charging, the net energy added over a charging duration $h$ is defined as follows:
-% \begin{equation}
-% f\!\big(\eta_c,\overline{p}_c,b_i(t),h\big)
-% =\int_{t}^{t+h}\eta_c \cdot p_c\!\left(\frac{b_i(t)}{\overline{b}_i}\right)\, dt,
-% \label{eq:f_cccv_oneline}
-% \end{equation}
-In the simulator, \eqref{eq:con_energy_update_charge} is implemented as a discrete integration with a small step $dt$, iteratively updating $b(t)$ and the corresponding SoC-dependent power over $[t,t+h]$. %Notice that unlike the classi~\cite{10225616}
+In the simulator, \eqref{eq:con_energy_update_charge} is \rev{integrated numerically} with a \rev{fine time} step \rev{$\Delta t = 0.01$~h}, iteratively updating $b(t)$ and the corresponding SoC-dependent power over $[t,t+h]$. 
 
 \begin{figure}
     \centering
@@ -608,6 +599,28 @@ In the simulator, \eqref{eq:con_energy_update_charge} is implemented as a discre
     \caption{Charging power profile and SoC evolution under constant-power (linear) charging versus tapered CCCV fast charging. Tapering reduces effective power at high SoC and changes optimal charging durations.}
     \label{fig:charging_curve}
 \end{figure}
+
+\begin{revblock}
+To quantify how strongly this nonlinear profile diverges from standard OR approximations, Table~\ref{tab:charging_model_comparison} evaluates the charging-time error of a constant-power linear model and Montoya-style concave piecewise-linear (PWL) approximations~\cite{montoya2017electric} with 3 to 7 breakpoints against the ODE-integrated CCCV curve across 150, 350, and 750~kW chargers ($\overline{b}=400$~kWh, $\eta_c=0.90$, $\underline{p}_c=150$~kW). While 5--7-segment PWL approximations capture the curve accurately ($0.1\%$--$0.6\%$ mean error), standard linear and coarse 3-segment models exhibit up to $28.8\%$--$28.9\%$ peak error at 350--750~kW, motivating exact ODE evaluation inside both our simulator and policy features.
+\end{revblock}
+
+\begin{table}[t]
+\begin{revfloat}
+\centering
+\small
+\caption{Relative charging-duration error (\%) across $(\mathrm{SoC}_{\mathrm{init}}, \mathrm{SoC}_{\mathrm{target}})$ pairs relative to the $\Delta t = 0.01$~h ODE-integrated CCCV curve ($\overline{b}=400$~kWh, $\eta_c=0.90$).}
+\label{tab:charging_model_comparison}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Station Power & Linear & 3-seg PWL~\cite{montoya2017electric} & 4-seg PWL & 5-seg PWL & 7-seg PWL \\
+\midrule
+150 kW (mean / max) & 1.2\% / 5.1\% & 2.7\% / 9.9\% & 2.7\% / 9.9\% & 0.6\% / 4.0\% & 0.1\% / 1.3\% \\
+350 kW (mean / max) & 5.0\% / 28.8\% & 4.7\% / 27.9\% & 2.6\% / 9.9\% & 0.6\% / 4.0\% & 0.1\% / 1.3\% \\
+750 kW (mean / max) & 5.0\% / 28.9\% & 4.7\% / 28.1\% & 2.6\% / 9.9\% & 0.6\% / 4.0\% & 0.1\% / 1.3\% \\
+\bottomrule
+\end{tabular}
+\end{revfloat}
+\end{table}
 
 The aforementioned charging model is important for electric truck operations because DC fast charging does not maintain constant power over the full SoC range. Instead, charging power typically tapers as SoC approaches high values, producing diminishing returns in energy gained per unit time. Figure~\ref{fig:charging_curve} visualizes the contrast between a linear charging model and a tapered fast-charging curve, highlighting why decisions about how long to charge cannot be approximated reliably by a linear model at high SoC.
 
@@ -639,304 +652,234 @@ Building on this formulation, a graph-based actor-critic architecture and a vari
 
 
 
-\subsection{Graph-Based Semi Markov Decision Process}\label{sec:smdp}
-The eTFRP operates in continuous time, and decisions are requested only when a truck enters the \texttt{Action\_Pending} state. 
-This event-driven nature of the problem, where each decision step doesn't consist of fixed time intervals, leads to an SMDP~\cite{Elsevier2013_ISBN9780124077959} defined by the tuple
-$\big(\mathcal{S},\{\mathcal{A}(s)\}_{s\in\mathcal{S}},P,r,\gamma\big)$,
-where $s_t\in\mathcal{S}$ denotes the state observed at the $t$-th decision step, $\mathcal{A}(s_t)$ is the state dependent action space, $P$ is a transition kernel that governs both the next state and the holding time between decisions, $r$ is the reward, and $\gamma\in(0,1)$ is a discount factor. 
-% Let $\{g_t\}_{t\ge 0}$ denote the increasing sequence of global times at which decision epochs occur (i.e., \textsc{TRUCK\_READY} events in the event-driven simulator), and define the random holding time $\Delta t_t \triangleq g_{t+1}-g_t$.
-The SMDP transition kernel is denoted $P(s_{t+1} \mid s_t, a_t)$ and is determined by the event-driven dynamics introduced in Equations~\eqref{eq:con_battery_bounds}-\eqref{eq:con_ports}. After taking action $a_t$ at state $s_t$, the simulator advances time until the next event (e.g., when a truck is in the ``Action Pending" state) and returns the corresponding next state $s_{t+1}$. 
+\subsection{\rev{Continuous-Time Event-Driven} Semi-Markov Decision Process}\label{sec:smdp}
+The eTFRP operates in continuous time, and decisions are requested only when a truck enters the \rev{\texttt{ready}} state. 
+\begin{revblock}
+Because time elapses irregularly between consecutive decision epochs $k \in \mathbb{N}_0$, let $\{t_k\}_{k \ge 0}$ denote the non-decreasing sequence of decision timestamps with random continuous sojourn times $\tau_k \triangleq t_{k+1} - t_k \ge 0$. Under a constant continuous discount rate $\beta > 0$, this yields a continuous-time Semi-Markov Decision Process (SMDP)~\cite{puterman1994markov,bradtke1995reinforcement} defined by $\big(\mathcal{S},\{\mathcal{A}(s)\}_{s\in\mathcal{S}},P,R,\beta\big)$, where $s_k \in \mathcal{S}$ is the state observed at epoch $k$ under the non-anticipative filtration $\mathcal{F}_{t_k}$, $\mathcal{A}(s_k)$ is the feasible action set, $P(s_{k+1},\tau_k \mid s_k,a_k)$ is the joint state-and-sojourn transition kernel governed by Equations~\eqref{eq:con_battery_bounds}--\eqref{eq:con_fcfs_queue}, and $R_k = R(s_k,a_k,s_{k+1})$ is the accrued operational reward over $[t_k, t_{k+1})$.
 
-\subsubsection{The state space}
+Crucially, observations satisfy strict non-anticipativity (\texttt{nominal\_eta}): while any truck $j \neq i_k$ is in transit, charging, or unloading, $s_k \in \mathcal{F}_{t_k}$ exposes only its nominal scheduled arrival estimate $t_j^{\mathrm{eta}} = t_{\mathrm{dep},j} + \tau_{u,v}$ and nominal pending energy $e_{u,v}$ computed at departure—never the realized stochastic travel duration $\tilde{\tau}_{u,v}$ or realized energy draw $\tilde{e}_{u,v}$ prior to arrival.
+\end{revblock}
 
-At each decision step $t$, only a single truck becomes active. If multiple trucks are ready at the exact same time, one is randomly selected; this is rare. 
-The state $s_t$ not only contains the state of the active truck $i$, but also contains the full system state needed to evaluate feasibility and to simulate subsequent evolution. The state $s_t\in \mathcal{S}$ is represented as a heterogeneous graph $\mathcal{G}^{\mathcal{S}}_t(\mathcal{V}^{\mathcal{S}}_t,\mathcal{E}^{\mathcal{S}}_t) \subset \mathcal{G}(\mathcal{V},\mathcal{E})$ built on the same entities and symbols used in the problem formulation described in Section~\ref{sec:problem_definition}.
-Specifically, as illustrated in Figure~\ref{fig:graph_conv}, a snapshot of the whole eTFRP system state can be converted into the state graph $\mathcal{G}^{\mathcal{S}}_t$ containing three node types comprising the node set $\mathcal{V}^{\mathcal{S}}_t$. Truck nodes are indexed by $i\in\mathcal{I}$, delivery nodes indexed by $d\in\mathcal{D}$, and charging-station nodes indexed by $c\in\mathcal{C}$.
+\subsubsection{The \rev{ID-free heterogeneous} state space}
 
-Each truck node has a feature vector $x^{\mathrm{Truck}}_i(t)\in\mathbb{R}$ defined as
+At each decision \rev{epoch $k$}, only a single truck \rev{$i_k$} becomes active. If multiple trucks are ready at the exact same time, one is \rev{selected deterministically in lowest-index order (yielding zero-sojourn epochs $\tau_k = 0$)}. 
+The state \rev{$s_k$} not only contains the state of the active truck \rev{$i_k$}, but also contains the full system state needed to evaluate feasibility and to simulate subsequent evolution. The state \rev{$s_k\in \mathcal{S}$} is represented as a heterogeneous graph \rev{$\mathcal{G}^{\mathcal{S}}_k(\mathcal{V}^{\mathcal{S}}_k,\mathcal{E}^{\mathcal{S}}_k)$} built on the same entities and symbols used in Section~\ref{sec:problem_definition}.
+Specifically, as illustrated in Figure~\ref{fig:graph_conv}, a snapshot of the whole eTFRP system state can be converted into the state graph \rev{$\mathcal{G}^{\mathcal{S}}_k$} containing three node types comprising the node set \rev{$\mathcal{V}^{\mathcal{S}}_k$: truck nodes $i\in\mathcal{I}$, delivery nodes $d\in\mathcal{D}$, and charging-station nodes $c\in\mathcal{C}$}.
+
+\begin{revblock}
+To guarantee strict permutation invariance and zero-shot cross-region transfer without memorizing integer road-node indices (e.g., California nodes $0$--$257$ vs.\ Texas nodes $0$--$665$), we strip all raw node, task, and truck integer identifiers from node and global linear projections (\texttt{id\_free\_features}) and encode structural identity solely via four binary relational edge channels constructed prior to zeroing IDs. Specifically, across schema \texttt{joint-fleet-v7}, each entity type carries fixed-width physical, temporal, and depot-relative features summarized in Table~\ref{tab:feature_schema}: truck nodes ($x_i^{\mathrm{Truck}} \in \mathbb{R}^{41}$) encode SoC, remaining payload, 12-state status code, nominal ETA and pending discharge/charge, queue position, completed count, and depot return distance/energy/reachability; delivery nodes ($x_d^{\mathrm{Delivery}} \in \mathbb{R}^{26}$) encode demand, completion/claim status, active-truck leg energy/time, and depot reachability; and charging stations ($x_c^{\mathrm{Charger}} \in \mathbb{R}^{18}$) encode rated power $\overline{p}_c$, efficiency $\eta_c$, port count $\kappa_c$, busy ports $|\mathcal{M}_c(t_k)|$, FCFS waitlist length $q_c(t_k)$, and utilization priors.
+
+For every typed relation $r = (\tau_{\mathrm{src}}, \tau_{\mathrm{dst}}) \in \{\mathrm{Truck}, \mathrm{Delivery}, \mathrm{Charger}\}^2$ and active pair $(u, v)$, the directed edge feature vector concatenates asymmetric physical shortest-path attributes with four relational identity indicators:
 \begin{equation}
-x^{\mathrm{Truck}}_i(t)\;=\;
-\Big[
-\frac{b_i(t)}{\overline{b}_i},\;
-% i,\;
-\text{status}_i(t),\;
-% \frac{k_i^{\text{done}}(t)}{K_i},\;
-\frac{|\mathcal{D}^*_i(t)|}{K_i},\;\
-\frac{t_i^{\text{elapsed}}(t)}{T},\;
-% \frac{\tau_i^{\text{traveled}}(t)}{1000},\;
-\frac{t_i^{\text{arrival}}(t)}{T}
-\Big]^\top,
-\;\;\;\quad \forall i \in \mathcal{I},
-\label{eq:truck_features}
-\end{equation}
-where the first term is the SoC of the truck, the second term denotes the operational status of truck $i$ in the event-driven simulator with a normalized one-hot encoding (e.g., \texttt{ready}, \texttt{routing}, \texttt{charging}, \texttt{waiting\_to\_charge}, \texttt{unloading}).
-The set $|\mathcal{D}^*_i(t)| \in \{1,\dots, {K_i}\}$ denotes the number of remaining deliveries for truck $i$, while $K_i$ is the total number of deliveries; hence, the third term is the normalized number of remaining deliveries. The scalar $t_i^{\text{elapsed}}(t)$ denotes the elapsed time since the start of truck $i$'s episode (normalized by the maximum simulation time $T$).
-% and $d_i^{\text{traveled}}(t)$ denotes the cumulative distance traveled.
-Finally, $t_i^{\text{arrival}}(t)$ shows the estimation of the next ``Action Pending'' event of truck $i$, so it would be zero for the active truck. 
-
-Each pending delivery node for truck $i$ at step $t$ ($d\in\mathcal{D}^*_i(t) \subseteq \mathcal{D}_i$) is associated with feature vector
-\begin{equation}
-x^{\mathrm{Delivery}}_d(t)\;=\;
-\Big[
-d_{i,k},\;
-|\mathcal{D}^{*}_{i}(t)|,\;
-\Big]^\top,
-\;\;\;\quad \forall i \in \mathcal{I}, \; \forall d_i \in \mathcal{D}_{i}^*(t).
-\label{eq:delivery_features}
-\end{equation}
-Note that already completed deliveries no longer need to be included in the state space as nodes, as they no longer affect future decisions.
-
-Finally, each charging-station node $c\in\mathcal{C}$ has a feature vector defined as:
-\begin{equation}
-x^{\mathrm{Charger}}_c(t)\;=\;
-\Big[
-c,
-\overline{p}_c,\;
-\eta_c,\;
-\kappa_c,\;
-\frac{|\mathcal{M}_c(t)|}{\kappa_c},\;
-q_c(t)
-\Big]^\top,
-\forall c \in \mathcal{C}
-\label{eq:charger_features}
-\end{equation}
-where $\overline{p}_c$ is the station peak power, $\eta_c$ the charging efficiency, $\kappa_c$ the number of charging ports, $\mathcal{M}_c(t)\subseteq\mathcal{I}$ the set of trucks occupying ports at time $t$ (as in~\eqref{eq:con_ports}), and $q_c(t)$ denotes the charger queue length at station $c$ at time $t$. Charging prices are assumed to be homogeneous across the traffic network; therefore, they are excluded from the charger state vector.
-
-The edges $\mathcal{E}_t$ of the graph are designed to reflect the transportation costs between all available nodes, as shown in the state graph of Figure~\ref{fig:graph_conv}.
-Edges are constructed for each pair of nodes $v,u\in\mathcal{C}\cup\mathcal{D}^*(t)\cup\mathcal{I}$, each with features:
-\begin{equation}
-x^{\mathrm{Edge}}_{uv}(t)\;=\;\big[\tau_{uv},\; e_{uv}\big]^\top.
+x^{\mathrm{Edge}}_{uv}(k) \;=\; \big[\, e_{uv},\ \tau_{uv},\ \mathbb{I}_{\mathrm{reach}}(u,v),\ \mathbb{I}_{\mathrm{co\text{-}loc}}(u,v),\ \mathbb{I}_{\mathrm{dest}}(u,v),\ \mathbb{I}_{\mathrm{claimed}}(u,v),\ \mathbb{I}_{\mathrm{pre}}(u,v) \,\big]^\top \in \mathbb{R}^{7},
 \label{eq:edge_features}
 \end{equation}
-% using the base travel time $\tau_{uv}$ and base energy requirement $e_{uv}$ defined on the directed graph $G=(\mathcal{V},\mathcal{E})$. 
-Since $\mathcal{G}$ is not assumed symmetric, these edge features generally satisfy $x^{\mathrm{edge}}_{uv}(t)\neq x^{\mathrm{edge}}_{vu}(t)$ when reversing direction, capturing direction-dependent travel and energy costs.
+where $\mathbb{I}_{\mathrm{co\text{-}loc}}$ indicates node co-location, $\mathbb{I}_{\mathrm{dest}}$ indicates whether $v$ is truck $u$'s active in-flight destination (or symmetric reverse), $\mathbb{I}_{\mathrm{claimed}}$ indicates delivery claims, and $\mathbb{I}_{\mathrm{pre}}$ indicates Mode~II preassignment. Alongside a $13$-dimensional global context vector $x_k^{\mathrm{Glob}}$ encoding progress and remaining time budget, this representation contains all physical couplings while remaining strictly invariant to arbitrary node-ID relabelings and entity permutations.
+\end{revblock}
+
+\begin{table}[t]
+\begin{revfloat}
+\centering
+\small
+\caption{ID-free heterogeneous state--action schema (\texttt{joint-fleet-v7}) used by GraphPPO and all learning baselines.}
+\label{tab:feature_schema}
+\begin{tabular}{@{}lc p{0.62\linewidth}@{}}
+\toprule
+Entity / Tensor & Dim. & Semantic Feature Blocks (raw integer IDs zeroed before linear projection) \\
+\midrule
+Truck node $x_i^{\mathrm{Truck}}$ & 41 & SoC, battery capacity, remaining payload, state code, active flag, ETA / elapsed time, pending energy/charge/service, queue rank, depot leg $(e,\tau,\mathbb{I}_{\mathrm{reach}})$, completed count \\
+Delivery node $x_d^{\mathrm{Delivery}}$ & 26 & Demand, pending/assigned status, distance/energy from active truck and from depot, service duration \\
+Charger node $x_c^{\mathrm{Charger}}$ & 18 & Peak power $\overline{p}_c$, efficiency $\eta_c$, ports $\kappa_c$, busy ports $|\mathcal{M}_c|$, FCFS queue $q_c$, observed wait/age priors, active-truck leg $(e,\tau)$ \\
+Typed edge $x_{uv}^{\mathrm{Edge}}$ & 7 & Directed nominal $(e_{uv}, \tau_{uv}, \mathbb{I}_{\mathrm{reach}})$ plus 4 binary relational indicators $(\mathbb{I}_{\mathrm{co\text{-}loc}}, \mathbb{I}_{\mathrm{dest}}, \mathbb{I}_{\mathrm{claimed}}, \mathbb{I}_{\mathrm{pre}})$ \\
+Global context $x_k^{\mathrm{Glob}}$ & 13 & Fleet time ratio, remaining deliveries/steps/invalid budget, episode clock, horizon ratio \\
+Action node $x_a^{\mathrm{Action}}$ & 13 & Action kind, leg duration/energy, target SoC, resulting battery, detour $\Delta \tau$, post-action depot/work distance \\
+\bottomrule
+\end{tabular}
+\end{revfloat}
+\end{table}
 
 \subsubsection{The feasible action space}\label{sec:feasible_actions}
 
-The action space in eTFRP is state-dependent because at each decision step only a subset of routing and charging decisions is feasible given the active truck's location, its available battery energy, the set of remaining deliveries, and the instantaneous availability of charging ports. 
+The action space in eTFRP is state-dependent because at each decision \rev{epoch $k$} only a subset of routing and charging decisions is feasible given the active truck's location, its available battery energy, \rev{remaining payload capacity,} the set of remaining deliveries, and the instantaneous availability of charging ports.
 
-To reduce the number of available action combinations, actions that navigate trucks to chargers are limited using a detour-based screening heuristic. 
-Let $\bar{d}_{i}(t)$ denote a reference delivery used to measure detours, defined as $\bar{d}_{i}(t)=d_{i}^{k_{i}(t)+1}$ in sequential mode and as the closest remaining delivery in flexible mode.
-For each charging station $c\in\mathcal{C}$, the incremental detour (in nominal travel time) of visiting $c$ before continuing toward $\bar{d}_{i_t}(t)$ is computed as
+\begin{revblock}
+At epoch $k$, candidate navigation actions cover all unserved feasible deliveries in $\mathcal{D}^*(s_k)$ (Mode~I, subject to payload $q_d \le Q_{\mathrm{rem},i_k}$, or the next sequential stop in Mode~II), depot return $d_{i_k}^0$ once assigned deliveries are completed, and charging stations $c \in \mathcal{C}$. Every navigation destination $v$ is checked under conservative energy headroom~\eqref{eq:con_energy_headroom}, including single-station reachability so a truck cannot strand without an energy-feasible onward path to a charger or depot:
 \begin{equation}
-\Delta \tau _{i,c} \;=\;\tau_{n_{i}(t),c}+\tau_{c,\bar{d}_{i}(t)}-\tau_{n_{i}(t),\bar{d}_{i}(t)}.
-\label{eq:charger_detour}
-\end{equation}
-Only the $k^{\mathrm{chg}}$ chargers with the smallest detour durations are retained as candidates.
-The resulting set of candidate navigation destinations is then
-$\hat{\mathcal{V}}_{t}:\{\mathcal{C}^{K_{\mathrm{chg}}}_{i}(t)\ \cup\ \mathcal{D}^{*}_{i}(t)$\}.
-This screening step focuses decisions on chargers that are nearby in terms of incremental route deviation, which is particularly relevant in freight operations, where large detours are unlikely to be attractive unless necessitated by feasibility constraints.
-Furthermore, a navigation decision to $v\in\hat{\mathcal{V}}_{t}$ is feasible only if it satisfies the conservative energy condition introduced in~\eqref{eq:con_energy_headroom}. This yields the feasible navigation action set
-\begin{equation}
-\mathcal{A}^{\mathrm{nav}}(s_t)\;=\;\Big\{\;\text{navigate}(v)\;:\; v\in \hat{\mathcal{V}}_{t},\ \alpha\,e_{n_{i}(t),v}<b_{i}(t)\;\Big\},
+\mathcal{A}^{\mathrm{nav}}(s_k)\;=\;\Big\{\;\text{navigate}(v)\;:\; v\in \mathcal{V}_{\mathrm{cand}}(s_k),\ b_{i_k}(t_k)-\alpha\,e_{n_{i_k}(t_k),v}\ge\underline{b}_{i_k},\ \text{payload \& escape feasible}\;\Big\}.
 \label{eq:feasible_nav}
 \end{equation}
-which filters candidate destinations by requiring sufficient battery energy under the safety multiplier $\alpha\ge 1$.
-
-Charging decisions are only meaningful when the active truck is at a charging station and can initiate charging.
-$\mathcal{M}_c(t)\subseteq\mathcal{I}$ is the set of trucks occupying ports at station $c$ at time $t$, and recall that at most $\kappa_c$ trucks can charge simultaneously.
-When $n_i(t)=c\in\mathcal{C}$ and a port is available, the truck may select a charging duration $h$ from a discrete set $\mathcal{H}$, which is used to model operationally realistic charging decisions at coarse time intervals. In this work, $\mathcal{H}=\{1,2,\ldots,12\}$ (hours), since a truck should not require more than 12 hours to fully charge, considering fast chargers. The feasible charging actions are therefore
+When truck $i_k$ is located at charging station $c = n_{i_k}(t_k) \in \mathcal{C}$ with a reserved or free port ($|\mathcal{M}_c(t_k)| < \kappa_c$) and $b_{i_k}(t_k) < \overline{b}_{i_k}$, the charging actions select a discrete Target-SoC level $u \in \mathcal{U}_c = \{0.5, 0.6, 0.7, 0.8, 0.9, 1.0\}$ strictly above the current SoC (or a discrete duration $h \in \{0.25, 0.5, 1.0\}$~h in sensitivity runs):
 \begin{equation}
-\mathcal{A}^{\mathrm{chg}}(s_t)\;=\;\Big\{\;\text{charge}(c,h)\;:\; c=n_{i}(t)\in\mathcal{C},\ |\mathcal{M}_c(t)|<\kappa_c,\ h\in\mathcal{H}\;\Big\}.
+\mathcal{A}^{\mathrm{chg}}(s_k)\;=\;\Big\{\;\text{charge}(c,u)\;:\; c=n_{i_k}(t_k)\in\mathcal{C},\ |\mathcal{M}_c(t_k)|<\kappa_c,\ u\in\mathcal{U}_c,\ u\overline{b}_{i_k} > b_{i_k}(t_k)\;\Big\}.
 \label{eq:feasible_charge}
 \end{equation}
-The overall feasible action set at step $t$ is given by
-$\mathcal{A}(s_t)\;=\;\mathcal{A}^{\mathrm{nav}}(s_t)\ \cup\ \mathcal{A}^{\mathrm{chg}}(s_t)$,
-and can equivalently be represented through a binary feasibility mask $m(s_t)$.
+The variable-cardinality feasible action set is $\mathcal{A}(s_k)=\mathcal{A}^{\mathrm{nav}}(s_k)\cup\mathcal{A}^{\mathrm{chg}}(s_k)$, encoded by a binary feasibility mask $m(s_k)$ over the padded action tensor $X_k^{\mathrm{act}} \in \mathbb{R}^{A_{\max}\times 13}$ (with raw target-node IDs zeroed before linear projection, leaving only routing/detour/SoC/depot features). Crucially, because the policy scores ragged feasible slices $(a \in \mathcal{A}(s_k))$ rather than fixed destination indices, changing fleet size $I$, customer count $D$, or regional charging map $|\mathcal{C}|$ alters $A_{\max}$ at runtime without altering any network parameter dimension.
+\end{revblock}
 
-The cardinality of $\mathcal{A}(s_t)$ varies across decision steps because both $\mathcal{D}^{*}_{i}(t)$ and the feasibility condition in~\eqref{eq:feasible_nav} depend on the active truck's state, and because charging actions are available only when $n_i(t)\in\mathcal{C}$ and station capacity remains.
-For algorithms that require a fixed action dimension (i.e., most RL implementations), a natural upper bound is obtained by enumerating all destination-based navigation actions and all charging-duration actions, yielding a fixed action set size of
-$ \lceil\mathcal{A}\rceil \;=\;|\mathcal{C}| \;+\; |\mathcal{D}_{i}(t)| \;+\; |\mathcal{H}|$,
-with infeasible actions suppressed at runtime via the binary mask $m(s_t)$.
-
-As shown in Figure~\ref{fig:graph_conv}, at each step $t$, the action set $\mathcal{A}(s_t)$ is also encoded as an action graph $\mathcal{G}^{\mathcal{A}}_t=(\mathcal{V}^{\mathcal{A}}_t,\mathcal{E}^{\mathcal{A}}_t)$,
-where $\mathcal{V}^{\mathcal{A}}_t$ contains one node per feasible action. The graph is fully connected with no edge features since the edges do not have a physical meaning, unlike the state graph, where edges represent physical trip distances. 
-Each action node $a$ has a three-dimensional feature vector
+\subsubsection{Reward function \rev{and exact active-time telescoping}}\label{sec:reward}
+\begin{revblock}
+Because multiple trucks execute asynchronously in continuous time, naively charging per-truck step duration $\Delta t_i$ double-counts overlapping intervals or misaligns event steps with total fleet operating hours~\eqref{eq:obj_time}. Instead, between consecutive decision epochs $t_k$ and $t_{k+1}$, we define the exact incremental \emph{fleet busy truck-hours}:
 \begin{equation}
-x^{\text{Action}}(t)=\big[\ \mathrm{type}(a),\ \widehat{b}(a),\ \widehat{t}(a)\ \big]^\top,
-\label{eq:action_node_features}
+\Delta W_k \;=\; \int_{t_k}^{t_{k+1}} \big|\mathcal{I}_{\mathrm{busy}}(s)\big|\,ds,
+\label{eq:elapsed_work}
 \end{equation}
-where $\mathrm{type}(a)$ identifies the action category (navigate-to-delivery, navigate-to-charger, or charge),
-$\widehat{b}(a)$ is the estimated battery energy after executing $a$ using the nominal updates in \eqref{eq:con_energy_update_travel}--\eqref{eq:con_energy_update_charge}, and
-$\widehat{t}(a)$ is the estimated completion time based on the nominal duration of the routing or charging action. 
-A graph-based representation of the state and the feasible action set enables GNN policies to exploit network structure while restricting decisions to feasible actions, thereby improving sample efficiency and generalization across varying fleet and infrastructure sizes.
-
-\subsubsection{Reward function}\label{sec:reward}
-A time-based reward is adopted to align the learning with the eTFRP objective function in~\eqref{eq:obj_time}, while providing additional shaping signals that encourage task completion and discourage unsafe behavior.
-The reward is defined as:
+where $\mathcal{I}_{\mathrm{busy}}(s) \subseteq \mathcal{I}$ is the set of trucks currently routing, waiting in a charger queue, charging, or unloading at continuous time $s$. The epoch reward is then defined as
 \begin{equation}
-r(s_t,a_t,s_{t+1})
-=
--\lambda_1\,\Delta t_i
-+\lambda_2\,\{\text{delivery completed at }t\}
-+\;\lambda_3\,\{\text{failure at }t\},
-% -\lambda_1\,\Delta t^{\mathrm{wait}}_i,
+R_k \;=\; -\lambda_1\,\Delta W_k \;+\; \lambda_2\,\Delta N^{\mathrm{del}}_k \;+\; \lambda_3\,\mathbb{I}\{\text{stranding failure in }(t_k, t_{k+1}]\} \;+\; R_k^{\mathrm{shape}},
 \label{eq:reward}
 \end{equation}
-where $\Delta t_i$ is the time passed since the last ``action pending'' status of truck $i$, including stochastic edge traversing, unloading, charging, and waiting at a charger queue times.
-This choice ensures that the reward directly reflects the operational time consumed by routing, service, and charging decisions under uncertainty. 
-Furthermore, $\lambda_1>0$ and $\lambda_2>0$ are scalar coefficients, and $\lambda_3<0$ is a terminal penalty.
-The delivery completion term $\lambda_2$ provides a sparse positive signal whenever a truck successfully completes a delivery, improving exploration and encouraging policies that complete assigned tasks efficiently.
-% In practice, delivery completion is detected when a truck arrives at a non-depot delivery location and finishes the corresponding unloading process, at which point the indicator $\mathbb{I}\{\text{delivery completed at }t\}$ is set to one.
-The failure term $\lambda_3$ is applied when the battery is depleted during a routing segment or when the truck becomes stranded without a feasible continuation. The terminal penalty is set to a sufficiently large magnitude to discourage risky decisions that violate energy feasibility, complementing the conservative feasibility logic used in the action set construction.
+where $\Delta N^{\mathrm{del}}_k \in \mathbb{N}_0$ counts deliveries completed during $(t_k, t_{k+1}]$, $(\lambda_1, \lambda_2, \lambda_3) = (10, 500, -1000)$ during training (or $\lambda_1 = 1, R_k^{\mathrm{shape}} = 0$ in base configuration), and $R_k^{\mathrm{shape}}$ optionally adds potential-free/terminal completion shaping $(\text{success bonus}=3000,\ \text{incompletion penalty}=4000)$ that vanishes or rewards feasible depot closure without altering optimal ordering on completed schedules.
 
-\subsection{Graph Actor-Critic Network Architecture}\label{sec:gnn_arch}
+\begin{proposition}[Exact Fleet Operating-Time Telescoping]\label{prop:telescoping}
+Along any realized trajectory from $t_0=0$ to terminal horizon $t_K$, the sum of epoch active-work increments $\sum_{k=0}^{K-1} \Delta W_k$ equals the exact total fleet operating hours in~\eqref{eq:obj_time},
+\[
+\sum_{k=0}^{K-1} \Delta W_k \;=\; \sum_{i\in\mathcal{I}}\left(\sum_m \tilde{\tau}_m^{(i)} + \sum_m h_m^{(i)} + \sum_m w_m^{(i)} + \sum_m \tilde{q}_m^{(i)}\right).
+\]
+Consequently, under unshaped evaluation ($\lambda_1 > 0$, $R_k^{\mathrm{shape}}=0$) over successfully completed schedules ($N^{\mathrm{del}}=|\mathcal{D}|$), maximizing undiscounted return strictly minimizes expected fleet operating hours.
+\end{proposition}
+\begin{proof}
+Deferred to Appendix~\ref{app:proofs}.
+\end{proof}
+\end{revblock}
+
+\subsection{\rev{Entity-Linked} Graph Actor-Critic Network Architecture}\label{sec:gnn_arch}
 
 \begin{figure}
     \centering
     \includegraphics[width=0.8\linewidth]{TruckNetwork.pdf}
-    % \caption{The proposed actor-critic neural network that can process the state and action graphs to generate actions and value estimation. }
-    \caption{Proposed graph-based actor--critic architecture. In (a), the heterogeneous state graph is encoded through graph feature extraction, hetero-interaction layers~\cite{arowolo2025generalizationgraphneuralnetworks}, and per-node-type mean pooling to obtain a fixed-size global state embedding, invariant to the number of nodes in the state. In (b), the critic head maps this state embedding to a state-value estimate. In (c), the actor head processes the feasible-action graph through graph convolutional layers and combines the resulting action embeddings with the state embedding to produce a policy over routing and charging actions.}
+    \caption{Proposed \rev{entity-linked} graph-based actor--critic architecture. In (a), the heterogeneous state graph is encoded through \rev{ID-free} feature \rev{projections}, \rev{typed residual message-passing layers}, and per-node-type \rev{mean--max pooling} to obtain a fixed-size global state \rev{embedding $z_k$ plus contextual node embeddings $\{h_v^{(L)}\}$}. In (b), the critic head maps \rev{$z_k$} to a \rev{scalar} state-value \rev{estimate $V_\phi(s_k) \in \mathbb{R}$}. In (c), \rev{feasible action nodes are initialized with active-truck and linked target-entity embeddings, refined via an $O(|\mathcal{A}|)$ self-and-mean interaction head}, and \rev{conditioned on $z_k$} to produce \rev{the} policy over \rev{feasible} routing and charging actions.}
     \label{fig:graph}
 \end{figure}
 
-
 Representing both the system state and the feasible action set as graphs enables an actor--critic architecture that exploits the relational structure of the transportation network and the shared charging infrastructure, while remaining invariant to the number of trucks, deliveries, and charging stations.
-The proposed actor and critic networks, visualized in Figure~\ref{fig:graph}, consist of a shared heterogeneous graph encoder that maps the state graph $\mathcal{G}^{\mathcal{S}}_t$ to latent representations, followed by (i) an actor head that scores the nodes of the action graph $\mathcal{G}_t^{\mathcal{A}}$ and creates a categorical policy over $\mathcal{A}(s_t)$, and (ii) a critic head that estimates the state value from a state embedding representation of $\mathcal{G}^{\mathcal{S}}_t$.
+The proposed actor and critic networks, visualized in Figure~\ref{fig:graph}, consist of a shared heterogeneous graph encoder that maps the state graph \rev{$\mathcal{G}^{\mathcal{S}}_k$} to latent representations, followed by (i) an actor head that scores the nodes of the action graph \rev{$\mathcal{G}_k^{\mathcal{A}}$} and creates a categorical policy over \rev{$\mathcal{A}(s_k)$}, and (ii) a critic head that estimates the state value from a state embedding representation of \rev{$\mathcal{G}^{\mathcal{S}}_k$}.
 
 \subsubsection{State Graph Encoder}
 
-Initially, the heterogeneous state graph $\mathcal{G}^{\mathcal{S}}_t$ is passed through node specific encoders $f_j(x^j)$ producing node embeddings $\{h_j^{(l)}\}$ for each layer $l$ where $j\in\{\mathrm{Truck},\mathrm{Delivery},\mathrm{Charger}\}$ denotes the node type (as defined in Section~\ref{sec:smdp}).
-Each node encoder starts with a single-layer Multilayer Perceptron (MLP), defined as $h_j^{(l)}(x)=W^{(l)}_{j}x+b^{(l)}_{j}$ with the trainable matrix $W^{(l)}\in\mathbf{R}^{F_{l-1} \times F_{l}}$ and bias vector $b^{(l)}\in\mathbf{R}^{F_{l}}$, where $F_{l}$ is the number of hidden nodes.
-The node embeddings are then refined through $L$ graph \emph{Hetero-Interaction} layers~\cite{arowolo2025generalizationgraphneuralnetworks}, which perform edge-relation-specific message passing across the directed edges of $\mathcal{G}^\mathcal{S}_t$. 
-The set of edges $\mathcal{E}^\mathcal{S}_t$ includes different edge types, denoted by $\mathcal{R}$, (e.g., truck$\rightarrow$delivery, truck$\rightarrow$charger, delivery$\rightarrow$truck, charger$\rightarrow$truck, etc.) where $\mathcal{N}_r(v)$ denotes the neighbors of node $v$ under relation $r\in\mathcal{R}$. 
-At layer $l\in\{0,\dots,L-1\}$, the messages of the graph convolution operation~\cite{kipf} are computed with a relation-specific function that conditions on both the sender $u$ and receiver $v$ node embeddings, and the edge feature vector $x^\text{edge}_{uv}$. 
-A message of relation $r$ is then defined as:
+Initially, the heterogeneous state graph \rev{$\mathcal{G}^{\mathcal{S}}_k$} is passed through \rev{running-normalized, ID-free} \rev{node-specific} encoders producing \rev{initial} node embeddings \rev{$h_v^{(0)} = \sigma\big(W_{\mathrm{in},\tau(v)}\,\tilde{x}_v + b_{\mathrm{in},\tau(v)}\big) \in \mathbb{R}^{d}$} for each \rev{node $v$ of type $\tau(v) \in \{\mathrm{Truck}, \mathrm{Delivery}, \mathrm{Charger}\}$}.
+\begin{revblock}
+The node embeddings are then refined through $L$ typed residual message-passing layers across all $9$ directed relation types $\mathcal{R} = \{\mathrm{Truck}, \mathrm{Delivery}, \mathrm{Charger}\}^2$. At layer $l \in \{0,\dots,L-1\}$, the directed message along edge $(u,v)$ of relation $r=(\tau(u),\tau(v))$ with neighbor set $\mathcal{N}_r(v)$ uses both sender embedding $h_u^{(l)}$ and directed edge features $x_{uv}^{\mathrm{Edge}} \in \mathbb{R}^7$:
 \begin{equation}
-\mu^{(l)}_{uv,r} \;=\; W^{(l)}_{r} \cdot (h_v^{(l-1)} \; \oplus \; h_v^{(l-1)} \; \oplus\; x^\text{edge}_{uv}) +b^{(l)}_{r}.
+\mu^{(l)}_{uv,r} \;=\; W^{(l)}_{r,\mathrm{src}}\,h_u^{(l)} \;+\; W^{(l)}_{r,\mathrm{edge}}\,x^{\mathrm{Edge}}_{uv}(k) \;+\; b^{(l)}_{r}.
 \label{eq:message}
 \end{equation}
-% and aggregated per relation,
-% \begin{equation}
-% \bar{m}^{(l)}_{v,r}
-% \;=\;
-% \sum_{u\in\mathcal{N}_r(v)} m^{(l)}_{u\rightarrow v,r},
-% \label{eq:agg}
-% \end{equation}
-% where the summation is permutation-invariant over the neighbors of $v$ under relation $r\in\mathcal{R}$.
-The node embedding is then updated by averaging over the relation-specific aggregated messages and combining them with a self-term,
+(Note that by linearity of summation over neighbors, computing affine edge messages on dense bipartite relations costs $O(|U||V|d)$ without materializing a $4$D edge-hidden tensor.) Each node $v$ aggregates incoming messages across all relations, normalizes by its total active in-degree $\tilde{d}_v = \max\!\big(1, \sum_{r\in\mathcal{R}}|\mathcal{N}_r(v)|\big)$, and applies a type-specific residual update with LayerNorm:
 \begin{equation}
 h_v^{(l+1)}
 \;=\;
-\sigma\!\left(
-W^{(l)}_{0}\,h_v^{(l)}
+\mathrm{LayerNorm}\!\left(
+h_v^{(l)}
 \;+\;
-\sum_{r\in\mathcal{R}} 
-\Big(W^{(l)}_{r} \;%\; \cdot \;
-\frac{1}{|\mathcal{N}_r(v)|} \; \sum_{u\in\mathcal{N}_r(v)} \mu^{(l)}_{uv,r}
-\Big)
-\right).
+\sigma\!\left(
+W^{(l)}_{\mathrm{upd},\tau(v)}
+\left[h_v^{(l)} \;\oplus\; \frac{1}{\tilde{d}_v}\sum_{r\in\mathcal{R}}\sum_{u\in\mathcal{N}_r(v)} \mu^{(l)}_{uv,r}\right]
++ b^{(l)}_{\mathrm{upd},\tau(v)}
+\right)
+\right),
 \label{eq:update}
 \end{equation}
-where $\sigma(\cdot)$ is a nonlinearity, such as the Rectified Linear Unit (ReLU) function. This construction allows different interaction patterns to be learned for each relation type while preserving permutation invariance within each neighborhood. In particular, directed transportation edges contribute messages that depend on $(\tau_{uv},e_{uv})$, enabling the embeddings to reflect both network topology and traversal costs, whereas interaction edges between trucks and infrastructure nodes propagate fleet-level context such as station congestion and remaining delivery structure.
+where $\sigma(\cdot)$ is the ReLU activation. This preserves permutation equivariance within each entity type while propagating asymmetric edge costs $(\tau_{uv}, e_{uv})$ and relational couplings $(\mathbb{I}_{\mathrm{co\text{-}loc}}, \mathbb{I}_{\mathrm{dest}}, \mathbb{I}_{\mathrm{claimed}}, \mathbb{I}_{\mathrm{pre}})$.
 
-Finally, as shown in Figure~\ref{fig:graph}.a, the global state embedding $z_t$ is computed by pooling over the node embeddings. In particular, mean pooling is applied per node type to get the intermediate embeddings $z_{j,t}$.
+As shown in Figure~\ref{fig:graph}.a, masked mean--max pooling is applied per node type and concatenated with a projected global embedding $g_k = \phi_{\mathrm{glob}}(x_k^{\mathrm{Glob}})$ to form the fixed-size state embedding $z_k$:
 \begin{equation}
-z_{j,t}
+z_{j,k}
 \;=\;
-\frac{1}{\lvert \mathcal{V}^{\mathcal{S}}_{j,t}\rvert}
-\sum_{v\in \mathcal{V}_j(\mathcal{G}^{\mathcal{S}}_t)} h_v^{(L)},
-\qquad \forall j\in\{\mathrm{Truck},\mathrm{Delivery},\mathrm{Charger}\},
+\left[\frac{1}{|\mathcal{V}^{\mathcal{S}}_{j,k}|}\sum_{v\in \mathcal{V}^{\mathcal{S}}_{j,k}} h_v^{(L)}
+\;\oplus\;
+\max_{v\in \mathcal{V}^{\mathcal{S}}_{j,k}} h_v^{(L)}\right],
+\qquad
+z_k \;=\; \phi_{\mathrm{read}}\!\big(z_{\mathrm{Truck},k} \;\oplus\; z_{\mathrm{Delivery},k} \;\oplus\; z_{\mathrm{Charger},k} \;\oplus\; g_k\big) \in \mathbb{R}^{d_{\mathrm{enc}}}.
 \label{eq:mean_pool_type}
 \end{equation}
- Then the intermediate embeddings are concatenated
-% \begin{equation}
-$z_t \;=\; z_{\mathrm{Truck},t} \;\oplus\; z_{\mathrm{Delivery},t} \;\oplus\; z_{\mathrm{Charger},t}$
-% \label{eq:global_pool}
-% \end{equation}
-to create the final state embedding $z_t$ preserving type information while remaining invariant to the number of nodes in the state graph, such as how many deliveries are left or how many trucks are in the graph.
+\end{revblock}
 
-\subsubsection{Action and Value Function Networks}
+\subsubsection{\rev{Entity-Linked} Action and Value Function Networks}
 
-As shown in Figure~\ref{fig:graph}.b, the value network is using the state embedding $z_t$, followed by a fully connected layer
-$V_{\phi}(s_t)\;=\;\sigma\!\left(W_v \; z_t + b_v\right)$, parameterized by parameters $\phi$.
-This value estimate serves as a low-variance baseline for the actor-critic updates, stabilizing learning by reducing the variance of the policy gradient signal.
-
-The actor operates on the feasible-action graph $\mathcal{G}_t^\mathcal{A}({\mathcal{V}^\mathcal{A}},\mathcal{E}_t^{\mathcal{A}})$, which contains one node per feasible action and is fully connected with no edge features.
-As shown in Figure~\ref{fig:graph}.c, each action $a\in\mathcal{A}(s_t)$ corresponds to an action node $a\in\mathcal{V}^{\mathcal{A}}$ 
-that is refined via $L^{\mathcal{A}}$ layers of graph convolution on the fully-connected feasible-action graph $\mathcal{G}_t^{\mathcal{A}}$. At layer $l\in\{0,\dots,L^{\mathcal{A}}-1\}$, the GCN update for each action node $a$ is
+\begin{revblock}
+As shown in Figure~\ref{fig:graph}.b, the critic network maps the state embedding $z_k$ through a two-layer unconstrained MLP to estimate real-valued returns (without a restrictive output ReLU):
 \begin{equation}
-h_{a}^{(l+1)}
+V_{\phi}(s_k)\;=\;W_{v,2}\,\sigma(W_{v,1}\,z_k + b_{v,1}) + b_{v,2} \in \mathbb{R}.
+\label{eq:value_head}
+\end{equation}
+
+Unlike prior decoupled heads that initialize each action only from raw action scalars, we ground every feasible candidate $a \in \mathcal{A}(s_k)$ in the contextual embeddings of the entities it connects (\emph{entity-linked action initialization}). Letting $i_k$ denote the active truck and $v(a) \in \mathcal{D}^*_k \cup \mathcal{C}$ denote the target entity matched via exact node ID (or zero vector for depot return), the initial action embedding is:
+\begin{equation}
+h_a^{(0)} \;=\; \sigma\!\Big(W_{\mathrm{act}}\big[\tilde{x}^{\mathrm{Action}}_a \;\oplus\; h_{i_k}^{(L)} \;\oplus\; h_{v(a)}^{(L)}\big] + b_{\mathrm{act}}\Big).
+\label{eq:action_entity_init}
+\end{equation}
+The feasible action nodes $\{h_a^{(0)}\}_{a\in\mathcal{A}(s_k)}$ are then refined via $L^{\mathcal{A}}$ residual \texttt{CompleteGraphGCN} interaction layers without self-loops. Crucially, exploiting the complete-graph symmetry of $\mathcal{G}^{\mathcal{A}}_k$, the leave-one-out competitor mean $\bar{h}_{-a}^{(l)}$ is computed exactly in linear time $O(|\mathcal{A}(s_k)|)$ by subtracting each node's self-embedding from the pooled segment sum, and projected with separated self and context weights:
+\begin{equation}
+h_a^{(l+1)}
 \;=\;
+\mathrm{LayerNorm}\!\left(
+h_a^{(l)}
+\;+\;
 \sigma\!\left(
-W_{\mathrm{a}}^{(l)}
-\sum_{v\in\mathcal{N}(a)\cup\{a\}}
-\frac{h_{a}^{(l)}}{\sqrt{\tilde{d}_a\,\tilde{d}_v}}
+W_{\mathrm{self}}^{(l)}\,h_a^{(l)}
+\;+\;
+W_{\mathrm{ctx}}^{(l)}\,\bar{h}_{-a}^{(l)}
+\;+\; b^{(l)}_{\mathrm{gcn}}
+\right)
 \right),
+\qquad
+\bar{h}_{-a}^{(l)} \;=\; \frac{1}{\max\big(1,|\mathcal{A}(s_k)|-1\big)}\left(\sum_{a'\in\mathcal{A}(s_k)} h_{a'}^{(l)} - h_a^{(l)}\right).
 \label{eq:action_gcn}
 \end{equation}
-where $\mathcal{N}(a)$ denotes the neighbors of $a$ in $\mathcal{G}_t^{\mathcal{A}}$, $\tilde{d}_a$ and $\tilde{d}_u$ are the degrees of nodes $a$ and $u$ in the graph with self-loops, respectively, and $W_{\mathrm{a}}^{(l)}$ is a learnable weight matrix.
-Then, actions are computed by conditioning the action embeddings on the global state embedding $z_t$, in particular by using the dot product $l_t(a) = <h_{a}^{L^{\mathcal{A}}}, z_t>, \; \forall  a\in\mathcal{V}^{\mathcal{A}}$.
-The policy is obtained by a softmax over the feasible actions,
+Finally, each refined action embedding $h_a^{(L^{\mathcal{A}})}$ is concatenated with the projected state context $\sigma(W_s z_k + b_s)$ and scored through a two-layer MLP $f_{\mathrm{score}}(\cdot)$ to yield logits $\ell_k(a)$ and the masked categorical policy:
 \begin{equation}
-\pi_{\theta}(a\mid s_t)\;=\;\frac{\exp(l_t(a))}{\sum_{a\in\mathcal{V}^{\mathcal{A}}}\exp(l_t(a))},
+\ell_k(a) \;=\; f_{\mathrm{score}}\!\big(h_a^{(L^{\mathcal{A}})} \oplus \sigma(W_s z_k + b_s)\big),
+\qquad
+\pi_{\theta}(a\mid s_k)\;=\;\frac{\exp(\ell_k(a))}{\sum_{a'\in\mathcal{A}(s_k)}\exp(\ell_k(a'))}.
 \label{eq:actor_policy}
 \end{equation}
-where $\theta$ is assumed to be all the trainable parameters contributing to the actor network, such as the weights and matrices mentioned before.
+Proposition~\ref{prop:equivariance} in Appendix~\ref{app:proofs} proves that this architecture guarantees strict permutation equivariance over entity rows and candidate actions, exact invariance to arbitrary node-ID relabeling, and $O(|\mathcal{A}|)$ action-head complexity.
+\end{revblock}
 
-Conditioning the actions only on the active-truck embedding $h_{i}^{(L)}$ would have made the estimate sensitive to the local operational context of the currently controlled truck (e.g., battery state, remaining deliveries, and current status), whereas the global state embedding~\cite{orfanoudakis2026gnndt} $z_t$ summarizes system-level interactions and constraints (e.g., shared charger occupancy, congestion, and queueing conditions).
-Overall, this actor-critic design uses the state graph encoder to capture system-wide coupling and feasibility structure, while the action graph encoder restricts decision-making to feasible, operationally relevant actions at each event-driven step.
+\subsection{\rev{Continuous-Time SMDP-GAE and} Variable Action Handling with GraphPPO}\label{sec:ppo}
+\begin{revblock}
+Here we summarize GraphPPO (Algorithm~\ref{alg:vappo}), a continuous-time SMDP extension of PPO~\cite{ppo} operating over ragged CSR variable-cardinality action batches. At each epoch $k$, the vectorized workers advance the continuous event queue and emit the state $s_k$, feasible mask $m(s_k)$, scalar reward $R_k$, and exact continuous sojourn time $\tau_k = t_{k+1} - t_k \ge 0$.
 
-
-
-\subsection{Variable Action Handling with GraphPPO}\label{sec:ppo}
-Here we introduce GraphPPO (outlined in Algorithm~\ref{alg:vappo}), a PPO~\cite{ppo} variant that uses the graph-based actor--critic architecture of Section~\ref{sec:gnn_arch}.
-At each step $t$, the simulator returns the state graph $\mathcal{G}^{\mathcal{S}}_t$ and the feasible action set $\mathcal{A}(s_t)$, from which we build the action graph $\mathcal{G}^{\mathcal{A}}_t$. The actor scores the action nodes to obtain $\pi_\theta(\cdot\mid s_t)$, assigning probability mass only to feasible actions.
-
-The overall objective of RL~\cite{SuttonReinforcementIntroduction} is to find a stochastic policy $\pi_\theta(a\mid s)$ that maximizes the expected discounted return $r$ in the eTFRP, defined as
-$J(\theta)\;\triangleq\;\mathbb{E}_{\pi_\theta}\!\left[\sum_{t=0}^{\infty}\gamma^{t}\,r_t\right]$, where $\gamma\in(0,1)$ is the discount factor. 
-The critic network is trained using the one-step Bellman target $y_t \;=\; r_t + \gamma\,V_\phi(s_{t+1})$, defined as
+To respect irregular event durations, the continuous-time objective maximizes $J(\theta) = \mathbb{E}_{\pi_\theta}[\sum_{k=0}^{\infty} e^{-\beta t_k} R_k]$, where $\beta \ge 0$ is the continuous discount rate (reducing to standard discrete-step $\gamma$ when per-step discounting is selected). Defining the per-transition continuous discount factor $\gamma_k \triangleq e^{-\beta \tau_k}$, the one-step SMDP Bellman residual and generalized advantage estimator (SMDP-GAE) become:
 \begin{equation}
-\mathcal{L}_V(\phi)\;=\;\mathbb{E}_t\!\left[\big(V_\phi(s_t)-y_t\big)^2\right].
-\label{eq:bellman_value}
-\end{equation}
-Using the standard PPO algorithm the advantages are estimated with generalized advantage estimation (GAE),
-\begin{equation}
-\widehat{A}_t 
-\;=\;
-\sum_{h=0}^{H-1}(\gamma\lambda)^h\,\big( r_{t+h} + \gamma\,V_\phi(s_{t+h+1}) - V_\phi(s_{t+h}) \big),
+\delta_k \;=\; R_k + \gamma_k\,V_\phi(s_{k+1}) - V_\phi(s_k),
+\qquad
+\widehat{A}_k \;=\; \sum_{h=0}^{H-1}\left(\prod_{m=0}^{h-1} \gamma_{k+m}\lambda\right)\delta_{k+h},
 \label{eq:gae}
 \end{equation}
-where $\lambda\in[0,1]$ controls the bias--variance trade-off and $H$ is the rollout horizon.
-Let $\theta_{\mathrm{old}}$ denote the parameters used to collect the rollout, and define the importance ratio
-\begin{equation}
-\rho_t(\theta)\;=\;\frac{\pi_\theta(a_t\mid s_t)}{\pi_{\theta_{\mathrm{old}}}(a_t\mid s_t)}.
-\label{eq:ratio}
-\end{equation}
-GraphPPO then maximizes the clipped surrogate objective
+with value targets $y_k = \widehat{A}_k + V_\phi(s_k)$ and value regression loss $\mathcal{L}_V(\phi) = \mathbb{E}_k[(V_\phi(s_k)-y_k)^2]$. Using CSR pointer vectors across variable-sized action sets $\mathcal{A}(s_k)$, policy ratios $\rho_k(\theta) = \pi_\theta(a_k\mid s_k)/\pi_{\theta_{\mathrm{old}}}(a_k\mid s_k)$ maximize the clipped PPO objective:
 \begin{equation}
 \mathcal{L}^{\mathrm{PPO}}(\theta)
-=\mathbb{E}_t\Big[
-\min\big(\rho_t(\theta)\widehat{A}_t,\ \mathrm{clip}(\rho_t(\theta),1-\epsilon,1+\epsilon)\widehat{A}_t\big)
-\Big],
+=\mathbb{E}_k\Big[
+\min\big(\rho_k(\theta)\widehat{A}_k,\ \mathrm{clip}(\rho_k(\theta),1-\epsilon,1+\epsilon)\widehat{A}_k\big)
+\Big]
 \label{eq:ppo_objective}
 \end{equation}
-which prevents overly large policy updates by constraining $\rho_t(\theta)$ to a trust region of width $\epsilon$. In practice, we optimize the combined loss consisting of the negative surrogate objective, the value regression loss~\eqref{eq:bellman_value}, and an entropy bonus to encourage exploration.
-
-
+jointly with $-\mathcal{L}_V(\phi)$ and an entropy bonus over $\mathcal{A}(s_k)$. Note that all parallel rollout environments maintain independent per-worker buffers and episode truncation bootstraps prior to advantage computation, preventing cross-environment leakage.
+\end{revblock}
 
 \begin{algorithm}[t]
-\caption{GraphPPO}
+\begin{revfloat}
+\caption{\rev{Continuous-Time SMDP} GraphPPO \rev{with Entity-Linked Variable-Action CSR Batching}}
 \label{alg:vappo}
 \begin{algorithmic}[1]
-\State \textbf{Input:} discount $\gamma$, clip $\epsilon$, GAE $\lambda$, rollout length $L$, update epochs $E$
-\State Initialize actor $\pi_\theta$ and critic $V_\phi$
+\State \textbf{Input:} continuous discount rate $\beta$, clip $\epsilon$, GAE $\lambda$, rollout length $H$, epochs $E$, parallel envs $M$
+\State Initialize actor $\pi_\theta$ (shared ID-free GNN + entity-linked \texttt{CompleteGraphGCN}) and critic $V_\phi$
 \For{iteration $=1,2,\dots$}
-    \State Set $\theta_{\mathrm{old}}\leftarrow \theta$; clear buffer $\mathcal{B}$
-    \For{$t=0,\dots,L-1$}
-        \State Observe state $s_t$ and feasible set $\mathcal{A}(s_t)$; build graphs $\mathcal{G}^{\mathcal{S}}_t$ and $\mathcal{G}^{\mathcal{A}}_t$
-        \State Compute $\pi_{\theta_{\mathrm{old}}}(\cdot\mid s_t)$; sample $a_t\sim\pi_{\theta_{\mathrm{old}}}(\cdot\mid s_t)$; step env $\rightarrow (r_t,s_{t+1})$
-        \State Store $(s_t,a_t,r_t,s_{t+1},\log\pi_{\theta_{\mathrm{old}}}(a_t\mid s_t))$ in $\mathcal{B}$
-        \If{episode terminates} \textbf{break} \EndIf
+    \State Set $\theta_{\mathrm{old}}\leftarrow \theta$; update running feature normalizers; clear per-env buffers $\{\mathcal{B}_m\}_{m=1}^M$
+    \For{$k=0,\dots,H-1$ (in parallel across $m=1,\dots,M$)}
+        \State Observe non-anticipative state $s_k^{(m)}$ and feasibility mask $m(s_k^{(m)})$ yielding ragged feasible actions $\mathcal{A}(s_k^{(m)})$
+        \State Encode $\mathcal{G}^{\mathcal{S}}_k$ (ID-free + relational edge channels), initialize linked actions~\eqref{eq:action_entity_init}, evaluate $\pi_{\theta_{\mathrm{old}}}(\cdot\mid s_k^{(m)})$ and $V_\phi(s_k^{(m)})$
+        \State Sample $a_k^{(m)}\sim\pi_{\theta_{\mathrm{old}}}(\cdot\mid s_k^{(m)})$; advance event queue $\rightarrow (R_k^{(m)}, s_{k+1}^{(m)}, \tau_k^{(m)})$
+        \State Compute $\gamma_k^{(m)} = e^{-\beta \tau_k^{(m)}}$ and store $(s_k^{(m)}, a_k^{(m)}, R_k^{(m)}, \gamma_k^{(m)}, V_\phi(s_k^{(m)}), \log\pi_{\theta_{\mathrm{old}}}(a_k^{(m)}\mid s_k^{(m)}))$ in $\mathcal{B}_m$
     \EndFor
-    \State Compute $\widehat{A}_t$ by GAE~\eqref{eq:gae} and value targets $y_t=r_t+\gamma V_\phi(s_{t+1})$
+    \State Per worker $m$, compute continuous-time SMDP-GAE $\widehat{A}_k^{(m)}$ via~\eqref{eq:gae} and returns $y_k^{(m)} = \widehat{A}_k^{(m)} + V_\phi(s_k^{(m)})$
     \For{epoch $=1,\dots,E$}
-        \State Sample minibatches from $\mathcal{B}$
-        \State Update actor $\theta$ by maximizing PPO objective~\eqref{eq:ppo_objective} (plus entropy bonus)
-        \State Update critic $\phi$ by minimizing $\mathbb{E}\big[(V_\phi(s_t)-y_t)^2\big]$
+        \State Sample minibatches packed with CSR action pointers \texttt{ptr} (zero cross-sample leakage)
+        \State Update $(\theta,\phi)$ via clipped surrogate~\eqref{eq:ppo_objective}, value MSE loss $\mathcal{L}_V(\phi)$, and masked entropy bonus
     \EndFor
 \EndFor
 \end{algorithmic}
+\end{revfloat}
 \end{algorithm}
 
 
@@ -949,57 +892,57 @@ which prevents overly large policy updates by constraining $\rho_t(\theta)$ to a
 
 
 
-\section{Results}
+\section{\rev{Computational Experiments}}
 
-This section presents the experimental evaluation of the proposed electric truck routing framework. First, the simulation setup is described, including the network configuration, stochastic travel and energy models, charging assumptions, and benchmark settings. The main results are then reported, with emphasis on solution quality, operational feasibility, and computational performance across the tested methods and problem instances.
+\begin{revblock}
+This section evaluates the proposed continuous-time SMDP and Entity-Linked Variable-Action GraphPPO framework under strict operational metrics and non-anticipative information parity across both routing regimes. First, Section~\ref{sec:setup} describes the multi-region road networks, nonlinear charging and uncertainty parameters, and Snellius training setup. Section~\ref{sec:exact_validation} establishes exact formulation correctness against exhaustive enumeration and confirms binding station congestion on the Mode~I validation pilot. Sections~\ref{sec:mode1_results}--\ref{sec:ood_results} present the Mode~I congested joint fleet benchmark, controlled 5-arm architectural/SMDP ablations, Mode~II corridor scaling up to 75 trucks, and zero-shot cross-region transfer to Texas and the Pacific Northwest.
+\end{revblock}
 
-\subsection{Experimental Setup}
+\subsection{Experimental Setup}\label{sec:setup}
 
 \begin{table}[t]
+\begin{revfloat}
 \centering
-\caption{Random variables and experimental settings used in the routing environment.}
-\label{tab:random_variables}
 \small
+\caption{Stochastic environment and infrastructure parameters used across the TR-C benchmark.}
+\label{tab:random_variables}
 \begin{tabular}{p{0.31\linewidth} p{0.61\linewidth}}
 \toprule
-\textbf{Random variable} & \textbf{Value / configuration} \\
+\textbf{Parameter / Variable} & \textbf{Value / configuration} \\
 \midrule
-Travel time $\tilde{\tau}_{uv}(t)$
-& $\tilde{\tau}_{uv}(t)\sim 
-\mathcal{N}\!\left(\tau_{uv},\sigma_{uv}^{2}(t)\right)$; 
-std.\ factor $0.15$, rush-hour multiplier $2.0$ \\
+Travel time $\tilde{\tau}_{uv}(t)$ &
+$\tilde{\tau}_{uv}(t)\sim\mathcal{N}(\tau_{uv},\sigma_{uv}^{2}(t))$ clipped to $[0.85,2.5]\tau_{uv}$; std.\ $0.15$, rush-hour $\times 2.0$ \\
 
-Energy consumption $\tilde{e}_{uv}$
-& 
-$\xi_{uv}=\operatorname{clip}\!\left(
-1+0.5\!\left(\frac{\tilde{\tau}_{uv}}{\tau_{uv}}-1\right)
-+\varepsilon_{uv},\,0.90,\,1.20
-\right)$ \\
-% , $\varepsilon_{uv}\sim\mathcal{N}\!\left(0,(0.05)^2\right)$ \\
+Energy consumption $\tilde{e}_{uv}$ &
+$\tilde{e}_{uv}=e_{uv}\xi_{uv}$, $\xi_{uv}=\operatorname{clip}(1+0.5(\tilde{\tau}_{uv}/\tau_{uv}-1)+\varepsilon_{uv},\,0.90,\,1.20)$, $\varepsilon_{uv}\sim\mathcal{N}(0,0.05^2)$ \\
 
-Charging duration $h$
-& $h\in\{1,2,\ldots,12\}$ h \\
+Charging actions &
+Target SoC $\mathcal{U}_c=\{0.5,0.6,0.7,0.8,0.9,1.0\}$ (sensitivity: 5\% grid; 15/30/60 min) \\
 
-Charging model
-& CCCV enabled; $p_c=50$ kW, $\eta_c=0.85$, taper from SoC $0.8$ \\
+Charging model &
+CCCV ODE ($\Delta t=0.01$~h); $\overline{p}_c\in\{150,350\}$~kW, $\underline{p}_c=150$~kW, $\eta_c=0.90$, taper from SoC $0.8$ \\
 
-Queueing time
-& Endogenous FCFS queue waiting time at charging stations \\
+Queueing &
+Endogenous multi-server FCFS queue waiting time at finite-port stations \\
 
-Unloading time
-& Fixed at $0.2$ h \\
+Unloading time $\tilde{q}$ &
+Stochastic unloading: base $0.2$~h, std.\ $0.20$, business-hours $\times 1.5$, clipped to $[0.75,1.5]\times$ base \\
 
-Initial battery
-& Full battery; $b_i=400$ kWh \\
+Truck specifications &
+$\overline{b}_i=400$~kWh, base speed $40$~km/h, payload capacity $Q_i=20$, full initial SoC \\
+
+Road networks &
+California ($258$ nodes, $25$ stations); OOD: Texas ($666$ nodes, $432$ chargers), PNW ($557$ nodes, $323$ chargers) \\
 \bottomrule
 \end{tabular}
+\end{revfloat}
 \end{table}
 
-The experimental benchmark is constructed on a directed transportation network derived from real California road-network data~\cite{ziyan2025}. The network is represented through precomputed shortest-path travel-time and energy dictionaries combined with charger metadata, resulting in a graph with 258 candidate delivery nodes, 66{,}049 directed edges, 25 charging stations, and 209 total charging ports.
-In every experimental run, only the subset of active and feasible edges is considered.
-In the main sequential setting (Table~\ref{tab:random_variables}), all vehicles are modeled as homogeneous electric trucks with a battery capacity of 400~kWh, a base speed of 40~km/h, and a full initial state of charge. At each environment reset, benchmark instances are generated online by assigning each truck a random origin and a feasible ordered delivery sequence satisfying the imposed hop-energy constraints. Across all instance families, the charging infrastructure remains fixed, while experimental difficulty is primarily varied through the number of simultaneously operating trucks.
+\begin{revblock}
+The primary training and benchmark instances use the directed California freight road network~\cite{ziyan2025} (258 candidate locations, 66{,}049 directed edges, 25 charging stations, and 209 total ports; Figure~\ref{fig:cali}), while zero-shot out-of-distribution (OOD) generalization is tested without retraining on directed highway networks constructed from Texas (666 nodes, 432 chargers) and the Pacific Northwest (557 nodes, 323 chargers). Stations mix $150$~kW and $350$~kW DC fast chargers ($\eta_c=0.90$, $\underline{p}_c=150$~kW) under the autonomous CCCV ODE profile~\eqref{eq:cccv_profile}. In Mode~I (\texttt{6T18C}: $I=6$ trucks, $D=18$ customers, payload limit $Q_i=20$, horizon $T=120$~h), port counts per station are scaled down to $1$--$2$ ports to induce severe multi-truck charging competition; in Mode~II (\texttt{1T3S} to \texttt{75T3S}, horizon $T=200$~h), full $209$-port capacities remain active and fleet-induced congestion arises naturally as fleet volume grows.
 
-To reflect operational realism, the benchmark integrates both exogenous and endogenous uncertainty. As shown in Section~\ref{sec:unc}, travel times are modeled as Gaussian perturbations around nominal shortest-path values, with time-dependent variance that increases during rush-hour periods, while realized travel durations are clipped to avoid implausible extremes. Energy consumption is also stochastic and correlated with traffic conditions. In the implemented benchmark, realized energy use is bounded between 0.90 and 1.20 times the nominal value, whereas routing feasibility is evaluated using the conservative upper multiplier of 1.20. Charging congestion is modeled endogenously through finite-capacity charging stations operating under first-come, first-served queues, so waiting times emerge from the realized interaction of fleet trajectories rather than from exogenously specified delays. Charging decisions are discretized into 12 admissible durations ranging from 1 to 12~h, and energy replenishment follows a nonlinear CCCV charging model implemented with a numerical integration step $\Delta t = 0.01$~h. 
+All training runs execute from random weight initialization without expert demonstrations across 3 independent random seeds on NVIDIA A100 GPUs (Snellius cluster; 2M transitions for Mode~I and 0.5M--1.5M transitions for Mode~II) with non-anticipative \texttt{nominal\_eta} observations, continuous SMDP discount rate $\beta=0.01$ ($\gamma_k=e^{-\beta\tau_k}$), 4-stage energy-ramp curriculum, and operating-time checkpoint selection strictly on disjoint validation seeds. Final evaluation uses paired test scenario streams (500 test seeds for Mode~I, 200 per scale for Mode~II and OOD regions) reporting only physical operational metrics: Schedule Success Rate (\%) with 95\% Wilson confidence intervals, Completed Delivery Fraction (\%), Fleet Operating Hours decomposed into Travel, Charging, Queue Wait, and Service hours, Makespan (h), and Online Inference Latency (ms/decision), along with paired Wilcoxon signed-rank tests on jointly solved scenarios. We intentionally avoid normalized shaped reward in headline tables because shaped terminal bonuses conflate feasibility with physical operating cost.
+\end{revblock}
 
 \begin{figure}
   \centering
@@ -1008,210 +951,209 @@ To reflect operational realism, the benchmark integrates both exogenous and endo
 \label{fig:cali}
 \end{figure}
 
-All reported results are averages over 200 evaluation scenarios, and training is performed with 5 random seeds to ensure statistical significance. GraphPPO's feature extractor has 3 graph layers, each with 256 nodes, a critic MLP head with 1 layer and 256 nodes, a learning rate of $3\times10^{-4}$, and a discount factor of $\gamma = 0.99$. For both GraphPPO and the PPO-based baselines, the nominal training budget is $10^6$ environment steps with periodic evaluation during training. 
-The generic PPO and MaskPPO baselines use the default Stable-Baselines3~\cite{sb3} configuration, with training requiring approximately 5--6 hours, compared with about 10 hours for the proposed GraphPPO. Although training requires several hours offline, the resulting models can generate high-quality solutions in real time at deployment.
-Training is done on a system with an A10 GPU and a 16-core Intel CPU, and 24 GB of RAM. 
+\subsection{\rev{Exact Nominal Model Validation and Mode I Congestion Pilot}}\label{sec:exact_validation}
 
+\begin{revblock}
+Before running large-scale RL training, we verify mathematical-programming correctness on deterministic nominal instances small enough to permit exhaustive enumeration over all feasible customer partitions, orderings, and charging insertions, and conduct a 20-seed validation pilot on Mode~I \texttt{6T18C} to confirm binding station queueing. Table~\ref{tab:exact_validation} reports both audits: (i) our CP-SAT solver (minimizing total operating time) matches the exact exhaustive brute-force optimum on all \textbf{30/30} test instances across $(2\mathrm{T},5\mathrm{C})$, $(2\mathrm{T},6\mathrm{C})$, and $(3\mathrm{T},4\mathrm{C})$, while ALNS achieves an optimality ratio of $1.000$; (ii) enumerating 60 preassigned per-truck instances confirms that restricting routes to at most one charger visit between consecutive deliveries is binding on $1/60$ plans ($19.372$~h vs.\ $18.477$~h unconstrained); and (iii) on the 20-seed Mode~I validation pilot, both CP-SAT and the queue-aware heuristic achieve $100\%$ completion while incurring $3.59$~h and $3.52$~h of mean endogenous FCFS queue wait ($7.70$~h and $10.12$~h 90th percentile), confirming that station contention is genuinely binding.
+\end{revblock}
 
-\subsection{Performance Across Truck Fleet Scales}
-
-Five routing algorithms are considered in this comparison. Mathematical optimization is used as a high-quality planning reference, obtained by solving the optimization model conservatively, as shown in Section~\ref{sec:obj_constraints}, under the same environment assumptions, but without fully accounting for the problem's stochastic nature.
-The heuristic algorithm is a rule-based baseline designed to construct feasible routing and charging decisions with low computational effort but without learning, generic PPO~\cite{ppo} is the most capable discrete-action RL algorithm and serves as the standard method applied without any explicit structural adaptation to the transportation graph or the feasibility structure of the problem, while MaskPPO~\cite{maskppo} augments PPO with an action-feasibility mask so that invalid routing and charging actions are removed during decision making. GraphPPO further extends this idea through graph-based state and action representations that encode interactions among trucks, deliveries, and charging stations under shared infrastructure constraints.
-
-Table~\ref{tab:genresults} summarizes the eTFRP performance across fleet sizes from  1 truck with 3 stops (1T3S) to 100 trucks (100T3S), and Figure~\ref{fig:wr} complements these averages by showing which method achieves the best outcome (referred to as ``win ratio'') on each individual test scenario.
-Although each truck completes exactly three delivery stops in this setting, the proposed formulation readily extends to an arbitrary number of stops, as demonstrated in the next section.
-Performance is evaluated using normalized reward (relative to the mathematical benchmark) and the scheduling success rate (number of routes completed without any stranded trucks). Therefore, values close to $1.0$ indicate near-benchmark performance, values substantially below $1.0$ indicate a clear performance gap, and values slightly above $1.0$ may still be observed because evaluation is carried out under stochastic simulation over 200 random scenarios, where Math. Opt. provides a conservative solution. Here, all learning algorithms are trained specifically for each problem setting.
-
-A clear separation among methods is reported in Table~\ref{tab:genresults}, with GraphPPO being the only learning-based method for which near-benchmark performance is retained across all settings, since normalized rewards of $0.987$ to $1.005$ are obtained for even the hardest setting with 100 trucks, while the corresponding success rates remain similar to the Math. Opt. solution. In contrast, PPO yields very weak results, with normalized reward ranging from $0.081$ to $0.321$ and success falling to $0\%$ from 5T3S onward. Furthermore, MaskPPO shows the strength of the proposed feasible action mask (shown in Section~\ref{sec:feasible_actions}) with normalized reward from $0.972$ to $0.989$ up to 30T3S, while its robustness is sharply reduced as scale increases, with success declining from $98.0\%$ in 1T3S to $53.0\%$ in 30T3S, $4.5\%$ in 50T3S, and $2.0\%$ in 100T3S. Meanwhile, the heuristic remains competitive only in smaller settings and is reduced to $0\%$ success from 30T3S onward.
-
-\label{sec:general-results}
-\begin{table}
+\begin{table}[t]
+\begin{revfloat}
 \centering
 \small
-\caption{Performance comparison of optimization, heuristic, and learning-based methods across different eTFRP settings. Each learning-based model was trained specifically for the corresponding eTFRP setting and subsequently evaluated on 200 random scenarios. Entries report normalized reward mean and standard deviation, while the success rate is shown within the parentheses (\%). Bold numbers denote the best normalized reward for each setting.}
-\resizebox{1\linewidth}{!}{
-\begin{tabular}{@{}lccccc@{}}
+\caption{Exact nominal model verification (exhaustive enumeration) and 20-seed Mode~I validation congestion pilot.}
+\label{tab:exact_validation}
+\begin{tabular}{@{}lcccc@{}}
 \toprule
-Setting & Math. Opt. & Heuristic & PPO & MaskPPO & GraphPPO (Ours) \\
+Audit / Pilot Setting & Instances & Match / Success & Operating / Opt.\ Metric & Queue Wait (h) \\
 \midrule
-1T3S & $\mathbf{1.000}$ ($99.5$\%) & $0.806$ $\pm$ $0.448$ ($83.0$\%) & $0.081$ $\pm$ $0.428$ ($15.5$\%) & $0.972$ $\pm$ $0.229$ ($98.0$\%) & $0.987$ $\pm$ $0.136$ ($99.0$\%) \\
-5T3S & $\mathbf{1.000}$ ($97.5$\%) & $0.814$ $\pm$ $0.213$ ($42.5$\%) & $0.091$ $\pm$ $0.198$ ($0.0$\%) & $0.980$ $\pm$ $0.085$ ($89.5$\%) & $\mathbf{1.000}$ $\pm$ $0.039$ ($97.0$\%) \\
-10T3S & $\mathbf{1.000}$ ($95.5$\%) & $0.803$ $\pm$ $0.150$ ($16.5$\%) & $0.083$ $\pm$ $0.152$ ($0.0$\%) & $0.989$ $\pm$ $0.055$ ($87.5$\%) & $\mathbf{1.000}$ $\pm$ $0.027$ ($95.0$\%) \\
-30T3S & $\mathbf{1.000}$ ($88.5$\%) & $0.796$ $\pm$ $0.082$ ($0.0$\%) & $0.125$ $\pm$ $0.086$ ($0.0$\%) & $0.974$ $\pm$ $0.035$ ($53.0$\%) & $0.999$ $\pm$ $0.014$ ($86.5$\%) \\
-50T3S & $1.000$ ($77.0$\%) & $0.802$ $\pm$ $0.066$ ($0.0$\%) & $0.305$ $\pm$ $0.090$ ($0.0$\%) & $0.948$ $\pm$ $0.036$ ($4.5$\%) & $\mathbf{1.005}$ $\pm$ $0.013$ ($76.5$\%) \\
-100T3S & $1.000$ ($59.5$\%) & $0.800$ $\pm$ $0.048$ ($0.0$\%) & $0.321$ $\pm$ $0.059$ ($0.0$\%) & $0.959$ $\pm$ $0.023$ ($2.0$\%) & $\mathbf{1.005}$ $\pm$ $0.011$ ($60.0$\%) \\
+Exact vs.\ Enum.\ $(2\mathrm{T},5\mathrm{C})$ & 10 & 10/10 CP-SAT match & ALNS ratio $1.000$ & 0.00 (nominal) \\
+Exact vs.\ Enum.\ $(2\mathrm{T},6\mathrm{C})$ & 10 & 10/10 CP-SAT match & ALNS ratio $1.000$ & 0.00 (nominal) \\
+Exact vs.\ Enum.\ $(3\mathrm{T},4\mathrm{C})$ & 10 & 10/10 CP-SAT match & ALNS ratio $1.000$ & 0.00 (nominal) \\
+Per-Truck Single-Stop Check & 60 plans & 1/60 binding & $19.372$~h vs.\ $18.477$~h & --- \\
+\midrule
+Mode~I Pilot: CP-SAT (10~s) & 20 val & 100.0\% $[0.839,1.000]$ & $160.44$~h (makespan $33.10$~h) & $3.59$ (p90 $7.70$) \\
+Mode~I Pilot: Heuristic & 20 val & 100.0\% $[0.839,1.000]$ & $175.72$~h (makespan $36.65$~h) & $3.52$ (p90 $10.12$) \\
 \bottomrule
 \end{tabular}
-}
-\label{tab:genresults}
+\end{revfloat}
 \end{table}
+
+\subsection{\rev{Mode I: Congested Joint Fleet Benchmark and Component Ablations}}\label{sec:mode1_results}
+
+\begin{revblock}
+Table~\ref{tab:mode1_main} summarizes the 500-seed paired test evaluation on congested Mode~I \texttt{6T18C}, comparing GraphPPO against optimization solvers (CP-SAT, ALNS, rolling-horizon MPC), the queue-aware heuristic, and learned baselines (Attention-RL, flat MaskPPO, unmasked GraphPPO). Table~\ref{tab:mode1_ablation} isolates the architectural, relational, queue-state, continuous-time SMDP discounting, and charging-discretization contributions across 3 matched training seeds under identical interaction budgets. \texttt{[PENDING: SLURM training and 500-seed test campaign in progress.]}
+\end{revblock}
+
+\begin{table*}[t]
+\begin{revfloat}
+\centering
+\small
+\caption{Mode~I (\texttt{6T18C}) 500-seed paired test results. Reported metrics are Success Rate (\%) with 95\% Wilson CI, Completed Fraction (\%), decomposed Fleet Operating Hours, Makespan (h), and online inference latency (ms/decision). Learning methods report mean across 3 training seeds.}
+\label{tab:mode1_main}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & Success \% (95\% CI) & Comp.\ \% & Total Op.\ (h) & Travel / Charge / Queue / Serv.\ (h) & Makespan (h) & ms/dec \\
+\midrule
+CP-SAT (10~s, \texttt{total\_time}) & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+ALNS (10~s) & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+Rolling-Horizon MPC & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+Queue-Aware Heuristic & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+\midrule
+Unmasked PPO & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+MaskPPO (Flat + Indep.) & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+Attention-RL + CompleteGCN & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+\textbf{GraphPPO (Full, Ours)} & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{revfloat}
+\end{table*}
+
+\begin{table}[t]
+\begin{revfloat}
+\centering
+\small
+\caption{Controlled 5-arm ablation and charging-action sensitivity on Mode~I (\texttt{6T18C}, 500 paired test seeds).}
+\label{tab:mode1_ablation}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Variant & Success \% & Total Op.\ (h) & Queue Wait (h) & Charge (h) & Paired $\Delta$ Op.\ (h) vs.\ Full \\
+\midrule
+\textbf{GraphPPO (Full)} & -- & -- & -- & -- & 0.00 \\
+\quad w/o Entity-Linked Action Init & -- & -- & -- & -- & -- \\
+\quad w/o Action Interaction (\texttt{indep.}) & -- & -- & -- & -- & -- \\
+\quad w/o Queue Features & -- & -- & -- & -- & -- \\
+\quad w/ Discrete Step ($\gamma=0.99$) & -- & -- & -- & -- & -- \\
+\midrule
+Sensitivity: Target-SoC 5\% Grid & -- & -- & -- & -- & -- \\
+Sensitivity: Fixed Durations (15/30/60~m) & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{revfloat}
+\end{table}
+
+\subsection{\rev{Mode II: Large-Fleet Corridor Scaling and Zero-Shot Size Transfer}}\label{sec:mode2_results}
+
+\begin{revblock}
+To evaluate scaling under rising station contention when delivery assignments are pre-specified (Mode~II), Table~\ref{tab:genresults} and Figure~\ref{fig:wr} compare optimization, heuristic, and learned policies across fleet sizes from \texttt{1T3S} to \texttt{75T3S} on 200 paired test scenarios per scale. Figure~\ref{fig:gen} evaluates zero-shot size transfer of the \texttt{50T3S}-trained GraphPPO checkpoint across unseen fleet and delivery-count regimes without fine-tuning. \texttt{[PENDING: SLURM Mode~II training and evaluation in progress.]}
+\end{revblock}
+
+\begin{table*}[t]
+\begin{revfloat}
+\centering
+\small
+\caption{Mode~II corridor scaling results across fleet sizes (\texttt{1T3S}--\texttt{75T3S}, 200 paired test seeds per scale). Entries report Success Rate (\%) and mean Fleet Operating Hours (Queue Wait Hours in parentheses).}
+\label{tab:genresults}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Setting & Math.\ Opt.\ (MILP/ALNS) & Heuristic & MaskPPO & Attention-RL & GraphPPO (Ours) \\
+\midrule
+\texttt{1T3S}  & -- & -- & -- & -- & -- \\
+\texttt{10T3S} & -- & -- & -- & -- & -- \\
+\texttt{30T3S} & -- & -- & -- & -- & -- \\
+\texttt{50T3S} & -- & -- & -- & -- & -- \\
+\texttt{75T3S} & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{revfloat}
+\end{table*}
 
 \begin{figure}
   \centering
   \includegraphics[width=1\linewidth]{win_rates.pdf}
-\caption{Comparison of episode-wise winning frequency across 200 simulation episodes for different eTFRP settings. Each bar shows the percentage of episodes in which a method produced the best-performing solution among the compared methods.}
+\caption{Comparison of episode-wise \rev{best-operating-time} winning frequency across simulation episodes for different \rev{Mode~II fleet settings}.}
 \label{fig:wr}
 \end{figure}
 
-Additional results are provided in Figure~\ref{fig:wr} through episode-wise win rates over the 200 evaluation scenarios, where in 5T3S the highest share is attained by the heuristic at $37.0\%$, with GraphPPO close behind at $35.5\%$ and Math.\ Opt.\ at $26.0\%$, while in 10T3S and 30T3S the largest win rates are still recorded for Math.\ Opt.\ at $54.0\%$ and $55.0\%$, with GraphPPO remaining second at $26.5\%$ and $43.0\%$, and in the largest settings a clear shift is observed, since GraphPPO attains $84.0\%$ in 50T3S and $78.5\%$ in 100T3S, compared with only $15.5\%$ and $21.0\%$ for Math.\ Opt., from which it can be inferred that near-benchmark average performance is not only preserved by GraphPPO, but superior competitiveness is also achieved in the most congested large-fleet regimes.
-
-
-
-
-\subsection{Generalization from a Single Training Setting}
-
 \begin{figure} 
 \centering
-     \subfloat[Normalized reward ratio]{
+     \subfloat[\rev{Zero-shot schedule success rate (\%)}]{
          \centering
          \includegraphics[width=0.4\linewidth]{grid_eval_3d_ratio_plot.pdf}
          \label{fig:gen_a}
          }
         \hspace{10mm}
-     \subfloat[Win ratio]{
+     \subfloat[\rev{Operating-time ratio vs.\ heuristic}]{
          \centering
          \includegraphics[width=0.4\linewidth]{grid_eval_3d_ratio_plot_win_ratio.pdf}
          \label{fig:gen_b}
          }
-    \caption{Generalization performance of a GraphPPO policy trained only on the 100T3S setting and evaluated without retraining across different eTFRP configurations, averaged over 50 random scenarios per case. Panel (a) reports the normalized reward ratio relative to Math.\ Opt., while panel (b) reports the win ratio against Math.\ Opt., defined as the percentage of scenarios in which GraphPPO achieves the better outcome.}
+    \caption{\rev{Zero-shot size-transfer performance of a single Mode~II GraphPPO policy evaluated without retraining across unseen truck counts and delivery depths.}}
         \label{fig:gen}
 \end{figure}
 
+\subsection{\rev{Zero-Shot Cross-Region Out-of-Distribution Transfer}}\label{sec:ood_results}
 
-A zero-shot generalization analysis is conducted in Figure~\ref{fig:gen}, where a single GraphPPO policy trained only on the 100T3S setting is applied directly to all other problem configurations without any retraining or fine-tuning. The horizontal axes span the number of trucks and the number of sequential stops per truck, while each reported value is averaged over 50 random scenarios. Two complementary metrics are shown. Panel~(a) reports the normalized reward ratio, defined as the average GraphPPO reward divided by the average reward of Math.\ Opt.\ for the same setting, so values above $1.0$ indicate that the transferred policy outperforms the conservative optimization benchmark on average. Panel~(b) reports the win ratio against Math.\ Opt., i.e., the percentage of scenarios in which GraphPPO achieves a better outcome than the optimization benchmark.
+\begin{revblock}
+Because GraphPPO zeros raw integer node identifiers and transfers topology solely via physical edge weights and relational edge indicators, a policy trained solely on California (258 nodes, 25 stations) can be deployed directly on unseen regional highway graphs with over $12\times$ more chargers. Table~\ref{tab:ood_transfer} reports zero-shot transfer of the California Mode~I \texttt{6T18C} models to Texas (666 nodes, 432 chargers) and the Pacific Northwest (557 nodes, 323 chargers) across 200 paired test seeds each. \texttt{[PENDING: SLURM cross-region evaluation upon Mode~I completion.]}
+\end{revblock}
 
-Strong transfer performance is observed over a broad region of the test space. In panel~(a), the normalized reward ratio remains very close to or above parity in almost all settings, typically lying around $1.00$ to $1.04$, while the strongest gains are obtained in larger and more congested instances, where values rise to approximately $1.06$ to $1.07$. The largest advantage is visible in high-truck and mid-to-high stop settings, especially around 150 to 200 trucks and roughly 5 to 7 stops, indicating that the policy learned on 100T3S captures decision patterns that remain effective as congestion and fleet interactions become even stronger.
-At the same time, only limited degradation is observed in smaller settings. A likely explanation is that instances with few trucks or stops offer relatively little variability in feasible solutions, making the decision landscape simpler. Consequently, the reward ratio remains close to 1.0, suggesting that the learned policy does not over-specialize to the training configuration.
-
-The win-ratio results in panel~(b) further support this conclusion, although a more heterogeneous pattern is observed because this metric is stricter than average reward comparison. For medium and large fleets with approximately 2 to 6 stops, GraphPPO wins in a large majority of scenarios, with win ratios often between $70\%$ and $100\%$, and with the highest values appearing in the dense multi-truck regimes where charger competition is strongest. By contrast, the smallest instances and the one-stop cases are associated with much lower win ratios, in some cases close to zero, indicating that the optimization benchmark remains more competitive when the problem structure is simple, and congestion at charging stations is limited. Overall, the results indicate that the policy trained on 100T3S generalizes well across both smaller and larger eTFRP settings, with the most substantial advantage retained in the operational regimes most relevant to large-scale fleet coordination.
-
-
-
-
-\subsection{In-Depth Analysis for a Single Setting}
-
-A more detailed comparison is provided through the representative 10T3S setting, which corresponds to 10 trucks and 3 sequential delivery stops per truck, while all reported values in Table~\ref{tab:10t3s_metrics} are averaged over 200 evaluation scenarios and are shown as mean $\pm$ standard deviation.
-
-The 10T3S setting is selected as a representative benchmark because it strikes a balance between problem complexity and computational tractability. With 10 trucks and 3 sequential delivery stops per truck, the setting introduces sufficient combinatorial diversity to meaningfully evaluate the model's decision-making capabilities while remaining interpretable for detailed analysis.
-Table~\ref{tab:10t3s_metrics} shows detailed results averaged over 200 evaluation scenarios.
-The reported {Reward} corresponds to the episodic return used by the environment, which jointly reflects routing, charging, waiting, unloading, successful delivery, and failure penalties. The {Success Rate} indicates the percentage of scenarios completed feasibly. The {Avg.\ Truck SoC at Finish} measures the average remaining battery level at the end of the episode, while {Total Deliveries} reports how many deliveries are completed across the fleet. The charging-related indicators are separated into {Total Charging Sessions}, which counts the number of charging actions; {Total Charging Time}, which measures the aggregate time spent charging, and {Total Waiting Time}, which captures the time spent in charger queues. In addition, {Total Routing Time} and {Unloading Time} quantify time spent traveling and servicing deliveries, {Total Time} summarizes the overall operational duration, and Exec.\ Time reports the wall-clock solution time required by each method.
-
-
-\begin{table}
+\begin{table}[t]
+\begin{revfloat}
 \centering
 \small
-\caption{Detailed metric performance comparison for the 10T3S setting over 200 evaluation scenarios. Reported values are the mean and standard deviation over the evaluation scenarios.}
-\begin{tabular}{@{}lccccc@{}}
+\caption{Zero-shot cross-region OOD transfer (California-trained models evaluated without retraining on 200 test scenarios in Texas and Pacific Northwest).}
+\label{tab:ood_transfer}
+\begin{tabular}{@{}lcccccc@{}}
 \toprule
-Metric & Math. Opt. & Heuristic & PPO & MaskPPO & GraphPPO (Ours) \\
+Method & \multicolumn{3}{c}{Texas (666 nodes, 432 chargers)} & \multicolumn{3}{c}{Pacific Northwest (557 nodes, 323 chargers)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+ & Success \% & Total Op.\ (h) & Queue (h) & Success \% & Total Op.\ (h) & Queue (h) \\
 \midrule
-Reward (-) & $14582$ $\pm$ $583$ & $11718$ $\pm$ $2245$ & $1244$ $\pm$ $2205$ & $14404$ $\pm$ $721$ & $14574$ $\pm$ $568$ \\
-Success Rate (\%) & $95.5$ $\pm$ $20.8$ & $16.5$ $\pm$ $37.2$ & $0.0$ $\pm$ $0.0$ & $87.5$ $\pm$ $33.2$ & $95.0$ $\pm$ $21.8$ \\
-Avg. Truck SoC at Finish (\%) & $36.0$ $\pm$ $3.4$ & $14.6$ $\pm$ $6.4$ & $27.0$ $\pm$ $6.4$ & $50.1$ $\pm$ $7.1$ & $14.2$ $\pm$ $2.4$ \\
-Total Deliveries (-) & $29.9$ $\pm$ $0.7$ & $27.4$ $\pm$ $2.2$ & $19.4$ $\pm$ $2.3$ & $29.7$ $\pm$ $0.9$ & $29.9$ $\pm$ $0.6$ \\
-Total Charging Sessions (-) & $13.5$ $\pm$ $1.8$ & $9.2$ $\pm$ $2.0$ & $0.0$ $\pm$ $0.0$ & $11.4$ $\pm$ $5.3$ & $13.5$ $\pm$ $2.6$ \\
-\midrule
-Total Charging Time (H) & $63.1$ $\pm$ $10.0$ & $28.4$ $\pm$ $7.7$ & $0.0$ $\pm$ $0.0$ & $87.8$ $\pm$ $19.0$ & $48.6$ $\pm$ $12.3$ \\
-Total Waiting Time (H) & $4.3$ $\pm$ $8.2$ & $0.7$ $\pm$ $2.0$ & $0.0$ $\pm$ $0.0$ & $5.4$ $\pm$ $9.0$ & $2.0$ $\pm$ $3.7$ \\
-Total Routing Time (H) & $224.3$ $\pm$ $16.6$ & $207.8$ $\pm$ $20.3$ & $132.5$ $\pm$ $12.7$ & $246.7$ $\pm$ $29.6$ & $249.6$ $\pm$ $23.2$ \\
-Unloading Time (H)& $4.0$ $\pm$ $0.1$ & $3.8$ $\pm$ $0.2$ & $3.5$ $\pm$ $0.3$ & $4.0$ $\pm$ $0.1$ & $4.0$ $\pm$ $0.1$ \\
-Total Time (H) & $295.8$ $\pm$ $27.3$ & $240.7$ $\pm$ $26.9$ & $136.0$ $\pm$ $12.9$ & $343.9$ $\pm$ $48.0$ & $304.1$ $\pm$ $35.0$ \\
-\midrule
-Exec. Time (s) & $1.9$ $\pm$ $0.7$ & $0.1$ $\pm$ $0.1$ & $0.2$ $\pm$ $0.2$ & $1.0$ $\pm$ $0.7$ & $1.7$ $\pm$ $0.3$ \\
+CP-SAT (re-solved) & -- & -- & -- & -- & -- & -- \\
+Queue-Aware Heuristic & -- & -- & -- & -- & -- & -- \\
+Attention-RL (zero-shot) & -- & -- & -- & -- & -- & -- \\
+\textbf{GraphPPO (zero-shot)} & -- & -- & -- & -- & -- & -- \\
 \bottomrule
 \end{tabular}
-\label{tab:10t3s_metrics}
+\end{revfloat}
 \end{table}
-
-For this case, near-equivalence between GraphPPO and the mathematical benchmark is observed in the two most important outcome metrics. A reward of $14574$ is obtained by GraphPPO, compared with $14582$ for Math.\ Opt., while the success rate remains almost identical at $95.0$ versus $95.5$. A comparable number of deliveries is also completed, with both methods averaging $29.9$ deliveries, and an identical average number of charging sessions is recorded at $13.5$. These results indicate that the proposed policy reproduces the overall quality and feasibility of the optimization benchmark under stochastic execution. By contrast, substantial degradation is observed for the heuristic and PPO baselines. The heuristic reaches a reward of $11718$ with only $16.5\%$ success, while generic PPO collapses completely with $0.0\%$ success and only $19.4$ completed deliveries. MaskPPO remains much stronger than PPO, with a reward of $14404$ and success of $87.5\%$, but still remains below both Math.\ Opt.\ and GraphPPO in reliability.
-
-The operational metrics further clarify the behavioral differences among methods. GraphPPO ends with a lower residual SoC than Math. Opt.\ at $14.2\%$ versus $36.0\%$, which suggests that less conservative battery utilization is being adopted while feasibility is still preserved. This behavior is also reflected in the charging profile, since GraphPPO spends only $48.6$ hours in charging compared with $63.1$ for Math. Opt., and queueing time is reduced from $4.3$ hours to $2.0$ h. At the same time, a longer routing time is observed for GraphPPO at $249.6$ hours versus $224.3$, so the final total time is slightly higher at $304.1$ hours compared with $295.8$. A different pattern is observed for MaskPPO, where a very high terminal SoC of $50.1\%$ is retained together with $87.8$ hours of charging time and $343.9$ hours of total time, indicating an overly conservative charging strategy. Finally, low online solution times are maintained by all methods, with $1.7$ seconds for GraphPPO and $1.9$ seconds for Math.\ Opt. (since there are only 10 trucks), while the heuristic and PPO-based baselines remain below one second, so near-real-time deployment remains feasible for the proposed policy in this setting.
-
-\subsection{From eTFRP to Single-Truck eVRP}
-
-In the previous subsections, performance was assessed for the complex stochastic eTFRP across multiple fleet scales, with routing quality coupled with shared charging infrastructure, queueing effects, and interactions among concurrently operating trucks. To further illustrate the adaptability of the proposed framework and its ability to address a wider range of routing problems, the focus now shifts to the flexible-delivery-order, single-truck, stochastic eVRP setting. In this setting, fleet-level interactions are eliminated, leading to a fundamentally different decision structure.
-In the 1T20S case, a single truck must serve 20 delivery locations, but the delivery order is not fixed in advance, so the sequence of customer visits must also be determined as part of the decision process in order to minimize total trip time. As a result, the problem is no longer dominated by charger competition, but instead by the joint difficulty of route construction, battery-feasible navigation, and charging planning over a longer delivery horizon. Since only one truck is considered, waiting time is zero for all methods. The heuristic baseline used in this setting is different from before and is inspired by the TSP. In detail, heuristic baseline is a nearest-neighbor route-construction method followed by local improvement steps, so a feasible tour is first built greedily by repeatedly visiting the closest unserved customer and is then refined through edge swaps that reduce total travel cost~\cite{5ade80e3-7757-300c-a7d3-653ed50f3347}.
-
-
-\begin{table}
-\centering
-\small
-\caption{Detailed performance comparison for the 1T20S single-truck eVRP setting over 100 feasible evaluation scenarios. Reported values are the mean $\pm$ standard deviation and include operational metrics.}
-\begin{tabular}{@{}lccccc@{}}
-\toprule
-Metric & Math. Opt. & Heuristic & PPO & MaskPPO & GraphPPO (Ours) \\
-\midrule
-Reward (-) & $10473$ $\pm$ $13$ & $9553$ $\pm$ $1379$ & $9089$ $\pm$ $1811$ & $10401$ $\pm$ $267$ & $10443$ $\pm$ $65$ \\
-Success Rate (\%) & $100.0$ $\pm$ $0.0$ & $48.9$ $\pm$ $50.3$ & $45.6$ $\pm$ $50.1$ & $96.7$ $\pm$ $18.1$ & $98.9$ $\pm$ $10.5$ \\
-Avg. Truck SoC at Finish (\%) & $28.9$ $\pm$ $6.2$ & $9.3$ $\pm$ $6.4$ & $11.9$ $\pm$ $10.8$ & $55.6$ $\pm$ $25.0$ & $60.7$ $\pm$ $19.1$ \\
-Total Deliveries (-) & $20.0$ $\pm$ $0.0$ & $19.1$ $\pm$ $2.2$ & $18.6$ $\pm$ $2.7$ & $20.0$ $\pm$ $0.2$ & $20.0$ $\pm$ $0.1$ \\
-Total Charging Sessions (-) & $0.9$ $\pm$ $0.8$ & $10.8$ $\pm$ $16.7$ & $0.0$ $\pm$ $0.0$ & $1.3$ $\pm$ $0.9$ & $2.2$ $\pm$ $6.8$ \\
-\midrule
-Total Charging Time (H) & $3.1$ $\pm$ $4.8$ & $11.6$ $\pm$ $17.8$ & $0.0$ $\pm$ $0.0$ & $11.9$ $\pm$ $6.7$ & $13.2$ $\pm$ $7.1$ \\
-% Total Waiting Time (H) & $0.0$ $\pm$ $0.0$ & $0.0$ $\pm$ $0.0$ & $0.0$ $\pm$ $0.0$ & $0.0$ $\pm$ $0.0$ & $0.0$ $\pm$ $0.0$ \\
-Total Routing Time (H) & $21.7$ $\pm$ $7.8$ & $45.1$ $\pm$ $36.2$ & $20.1$ $\pm$ $2.6$ & $34.8$ $\pm$ $11.0$ & $36.0$ $\pm$ $12.2$ \\
-Unloading Time (H) & $2.0$ $\pm$ $0.0$ & $2.0$ $\pm$ $0.2$ & $1.9$ $\pm$ $0.3$ & $2.0$ $\pm$ $0.0$ & $2.0$ $\pm$ $0.0$ \\
-Total Time (H) & $26.8$ $\pm$ $12.5$ & $58.6$ $\pm$ $53.9$ & $22.0$ $\pm$ $2.8$ & $48.7$ $\pm$ $17.3$ & $51.2$ $\pm$ $19.1$ \\
-\midrule
-Exec. Time (s) & $233.1$ $\pm$ $106.4$ & $0.2$ $\pm$ $0.1$ & $0.2$ $\pm$ $0.2$ & $0.2$ $\pm$ $0.2$ & $0.8$ $\pm$ $0.3$ \\
-\bottomrule
-\end{tabular}
-\label{tab:1t20s_metrics}
-\end{table}
-
-As observed in Table~\ref{tab:1t20s_metrics}, near-optimal performance is again obtained by GraphPPO, although the relative differences among the strongest methods become smaller in this setting because the optimization benchmark is no longer affected by resource competition. A mean reward of $10443$ is obtained by GraphPPO, compared with $10473$ for Math.\ Opt., while the success rate remains at $98.9\%$ versus $100.0\%$ for the optimization benchmark. Full-service completion is also essentially preserved, with $20.0$ deliveries completed by GraphPPO, compared with $20.0$ by Math.\ Opt. A similarly strong pattern is observed for MaskPPO, which achieves a reward of $10401$ and a success rate of $96.7\%$. In contrast, much weaker results are obtained with the heuristic and generic PPO baselines, whose success rates are only $48.9\%$ and $45.6\%$, respectively, and their rewards are $9553$ and $9089$. These results indicate that, even in the absence of charger congestion, explicit feasibility-aware learning remains important, whereas generic RL without structural adaptation remains unreliable.
-
-The operational metrics show that the remaining gap between GraphPPO and Math.\ Opt.\ is not driven by missed deliveries, but mainly by differences in charging and routing behavior. Math.\ Opt.\ completes the route with only $0.9$ charging sessions on average and $3.1$ hours of charging time, together with the shortest total time of $26.8$ hours. By comparison, GraphPPO achieves nearly the same reward and delivery completion level, but does so with a more conservative energy strategy, finishing with an average SoC of $60.7\%$, using $2.2$ charging sessions, and spending $13.2$ hours charging, for a total time of $51.2$ hours. A similar conservative pattern is observed for MaskPPO, which finishes with $55.6\%$ SoC and a total time of $48.7$ hours. The heuristic, by contrast, is associated with inefficient charging and routing decisions, with $10.8$ charging sessions, $11.6$ hours of charging time, and $58.6$ hours of total time, while PPO fails even more severely, with no charging actions, only $18.6$ deliveries completed, and early infeasible termination. The route visualization supports this interpretation, since the optimization- and feasibility-aware learning methods are associated with coherent long-horizon routing patterns, whereas the weaker baselines are associated with inefficient detours or premature failure. A substantial computational advantage is nevertheless retained by GraphPPO, since Math.\ Opt.\ requires $233.1$ seconds per instance, whereas GraphPPO requires only $0.8$ seconds, which shows that near-optimal eVRP performance can be obtained with much lower online computation.
-
-
-% \subsection{Ablation studies}
-
-% Different topK strategies? Different feasible action masks
-
-% \begin{table}[!h]
-%     \centering
-%     \caption{Design ablation study comparing different policy architectures.}
-%     \label{tab:design_ablation}
-%     \begin{tabular}{lcc}
-%         \toprule
-%         \textbf{Policy Architecture} 
-%         & \textbf{Avg. Reward} 
-%         & \textbf{Violations} \\
-%         \midrule
-%         Pointer Network policy 
-%         & -- 
-%         & -- \\
-        
-%         Attention Network (Kool et al.) 
-%         & -- 
-%         & -- \\
-        
-%         Normal MLP (Hyper-graph) 
-%         & -- 
-%         & -- \\
-        
-%         \midrule
-%         Ours (Final Model) 
-%         & -- 
-%         & -- \\
-%         \bottomrule
-%     \end{tabular}
-% \end{table}
-
-% \newpage
 
 \section{Conclusion}
 
-This paper introduced a truck-oriented, learning-compatible framework for the eTFRP and eVRP under charging constraints, nonlinear charging behavior, and operational uncertainty. The problem was formulated as an event-driven semi-Markov decision process with shared charging resources, stochastic travel and energy consumption, and feasibility-aware decision-making, and solved using the proposed GraphPPO method. Across the main multi-truck benchmark, GraphPPO remained consistently close to the mathematical programming baseline, achieving normalized rewards of 0.987--1.005 from 1 to 100 truck instances, while maintaining high success rates even when fleet size increased. By contrast, generic PPO and the heuristics failed almost completely beyond the smallest setting, and MaskPPO, although much stronger than PPO, lost reliability at larger scales. The detailed fleet-level analysis further showed that GraphPPO matched the optimization benchmark not only in reward and deliveries completed, but also through more effective charging behavior, including lower charging and waiting times than MaskPPO under shared infrastructure. In the single-truck stochastic eVRP setting, GraphPPO also remained highly competitive, indicating that its value extends beyond fleet-level congestion management to the underlying energy-feasible routing problem itself. Taken together, these results show that the combination of graph-based state--action modeling and explicit feasibility-aware action selection provides a practical and scalable approach to electric truck routing in operationally realistic settings. 
+\begin{revblock}
+This paper formulated coupled electric truck fleet routing and charging under stochastic travel, energy, unloading, autonomous CCCV fast-charging ODEs, and endogenous multi-server FCFS station queues as a unified continuous-time, event-driven SMDP spanning both joint multi-truck assignment (Mode~I) and large-fleet corridor dispatch (Mode~II). To solve the SMDP without node-ID memorization or fixed action vocabularies, we proposed Entity-Linked Variable-Action GraphPPO, combining an ID-free heterogeneous graph encoder with relational identity edge channels, entity-linked action initialization, an $O(|\mathcal{A}|)$ self-and-mean action-interaction head, continuous-time exponential discounting ($e^{-\beta\tau_k}$), and an exact telescoping fleet active-time reward (Proposition~\ref{prop:telescoping}). Analytical verification established 30/30 exact agreement between our CP-SAT nominal model and exhaustive enumeration while quantifying up to 28.9\% max error from linear or 3-segment piecewise-linear charging approximations at 350--750~kW. \texttt{[PENDING: SLURM summary of Mode~I, Mode~II, ablation, and TX/PNW OOD operational findings.]}
 
-Several directions for future research follow naturally from this work. First, the current benchmark could be extended to more complex service constraints such as time windows and depot return policies. Second, the interaction between routing and charging could be modeled more deeply by incorporating reservation policies, electricity prices, larger charger heterogeneity, and explicit grid constraints, thereby advancing integrated logistics-energy decision-making. 
-Finally, broader out-of-distribution evaluation and richer ablation studies would help clarify how the proposed method transfers across regions, infrastructure densities, and uncertainty regimes. 
-Such extensions would further strengthen the role of learning-based methods as decision-support tools for real-world electric freight operations. 
+Future work will extend this open-science benchmark to hard customer time windows, dynamic intra-day request arrivals, station electricity pricing, and multi-carrier collaborative reservation mechanisms.
+\end{revblock}
 
 % \section*{Acknowledgements}
 % The study was funded by the DriVe2X research and innovation project of the European Commission, grant number 101056934. This work also used the Dutch national e-infrastructure, with support from the SURF Cooperative, under grant no. EINF-5716.
 
 % \printcredits
+
+\appendix
+\begin{revblock}
+\section{Baseline Formulations and Information-Parity Protocol}\label{app:baselines}
+All learned policies and operations-research baselines share identical non-anticipative state access ($\mathcal{F}_{t_k}$, \texttt{nominal\_eta}) at decision time, identical conservative energy headroom ($\alpha=1.15$, charger escape check), and identical continuous-time stochastic replay:
+\begin{itemize}
+    \item \textbf{CP-SAT Nominal Planner (Mode~I):} Formulates a capacitated multi-truck vehicle routing MIP in OR-Tools CP-SAT minimizing total fleet route time using integer milliseconds scaling ($\times 1000$) to eliminate discretization drift, with energy-proportional charging estimates; solved with a $10$~s budget and executed closed-loop with safe-navigation repair on energy/queue deviations.
+    \item \textbf{Per-Truck Gurobi MILP (Mode~II):} Solves an exact preassigned per-truck MILP for each corridor using piecewise-linear charging segments; explicitly qualified as optimal only within its single-charger-per-leg modeling restriction (Section~\ref{sec:exact_validation}).
+    \item \textbf{ALNS:} Adaptive Large Neighborhood Search ($10$~s budget, destroy fraction $[0.15, 0.40]$, simulated annealing cooling $0.9985$) minimizing nominal total operating time with online closed-loop replanning on delivery completion.
+    \item \textbf{Rolling-Horizon MPC:} Receding-horizon tree search (depth $4$, branching $4$) scoring candidate deliveries and low-detour chargers under deterministic travel and CCCV integration.
+    \item \textbf{Queue-Aware Greedy Heuristic:} Fast reactive dispatch ($O(|\mathcal{A}|)$) choosing nearest energy-feasible deliveries or minimum-detour Target-SoC recharges weighted by port occupancy.
+    \item \textbf{Learning Baselines:} Attention-RL (Transformer encoder over concatenated entity sequence with identical ID-free preprocessing and \texttt{CompleteGraphGCN} head), Flat MaskPPO (concatenated feature vector + independent scoring head), and Unmasked PPO (identical GraphPPO backbone with feasibility mask removed and invalid-action penalty).
+\end{itemize}
+
+\section{Proofs of Theoretical Properties}\label{app:proofs}
+
+\begin{proof}[Proof of Proposition~\ref{prop:telescoping}]
+Let $u_i(s) \in \{0,1\}$ indicate whether truck $i \in \mathcal{I}$ is in an active operating state (\texttt{routing}, \texttt{waiting\_to\_charge}, \texttt{charging}, or \texttt{unloading}) at continuous simulation time $s \in [0, t_K]$. By construction of the simulator's discrete-event transition kernel, trucks transition between busy and idle/terminal states only at decision or internal events, so $|\mathcal{I}_{\mathrm{busy}}(s)| = \sum_{i\in\mathcal{I}} u_i(s)$ is piecewise constant between epochs $[t_k, t_{k+1})$. Summing $\Delta W_k = \int_{t_k}^{t_{k+1}} |\mathcal{I}_{\mathrm{busy}}(s)|\,ds$ over consecutive epochs $k = 0,\dots,K-1$ gives
+\[
+\sum_{k=0}^{K-1} \Delta W_k
+= \sum_{k=0}^{K-1} \int_{t_k}^{t_{k+1}} \sum_{i\in\mathcal{I}} u_i(s)\,ds
+= \sum_{i\in\mathcal{I}} \int_{0}^{t_K} u_i(s)\,ds.
+\]
+For each truck $i$, the indicator $u_i(s)$ equals $1$ on disjoint intervals partitioning its realized travel legs, FCFS charger queue waits, active charging intervals, and delivery unloading intervals, and equals $0$ only after terminal depot arrival or failure. Thus $\int_{0}^{t_K} u_i(s)\,ds = \sum_m \tilde{\tau}_m^{(i)} + \sum_m h_m^{(i)} + \sum_m w_m^{(i)} + \sum_m \tilde{q}_m^{(i)}$. With $\lambda_1>0$ and $R_k^{\mathrm{shape}}=0$ on completed schedules ($\sum_k \Delta N_k^{\mathrm{del}} = |\mathcal{D}|$ constant), minimizing $-\mathbb{E}[\sum_k R_k]$ reduces strictly to minimizing expected total fleet operating hours~\eqref{eq:obj_time}.
+\end{proof}
+
+\begin{proposition}[Permutation Equivariance, ID Invariance, and Linear Head Complexity]\label{prop:equivariance}
+Let $\pi_{\mathcal{I}}, \pi_{\mathcal{D}}, \pi_{\mathcal{C}}$ be arbitrary permutations of truck, delivery, and charger rows, $\sigma_{\mathrm{ID}}$ be any injective relabeling of graph node/task identifiers preserving equality, and $\pi_{\mathcal{A}}$ be any permutation of feasible action candidates $\mathcal{A}(s_k)$. Under \texttt{id\_free\_features}, the GraphPPO critic $V_\phi(s_k)$ is invariant and the actor policy satisfies $\pi_\theta(\pi_{\mathcal{A}}(a)\mid \pi(s_k)) = \pi_\theta(a\mid s_k)$, while one forward pass of the \texttt{CompleteGraphGCN} head takes $O(|\mathcal{A}(s_k)|d)$ time.
+\end{proposition}
+\begin{proof}
+Prior to zeroing raw integer ID columns, the relational edge constructor evaluates only exact equality predicates ($\mathbb{I}_{\mathrm{co\text{-}loc}}, \mathbb{I}_{\mathrm{dest}}, \mathbb{I}_{\mathrm{claimed}}, \mathbb{I}_{\mathrm{pre}}$), and entity-linked action initialization matches $v(a)$ via exact equality $\mathbb{I}[v(a)=v]$. Because injective relabeling $\sigma_{\mathrm{ID}}$ preserves all equality indicators identically and raw ID coordinates are zeroed before linear layers, both $x_{uv}^{\mathrm{Edge}}$ and $\tilde{x}_v$ are invariant to $\sigma_{\mathrm{ID}}$. In the state encoder, typed aggregation~\eqref{eq:update} sums over neighbor sets and mean--max readout~\eqref{eq:mean_pool_type} pools symmetrically per entity type, rendering $\{h_v^{(L)}\}$ equivariant and $z_k$ invariant under $(\pi_{\mathcal{I}}, \pi_{\mathcal{D}}, \pi_{\mathcal{C}})$, whence $V_\phi(s_k)$ is invariant. Finally, for every action $a\in\mathcal{A}(s_k)$, the leave-one-out competitor mean $\bar{h}_{-a}^{(l)} = \big(\sum_{a'} h_{a'}^{(l)} - h_a^{(l)}\big)/\max(1, |\mathcal{A}(s_k)|-1)$ computes the exact complete-graph neighborhood average in one segmented sum ($O(|\mathcal{A}(s_k)|d)$ FLOPs) and is equivariant under $\pi_{\mathcal{A}}$, so~\eqref{eq:actor_policy} produces identical probabilities up to $\pi_{\mathcal{A}}$.
+\end{proof}
+\end{revblock}
 
 %% Loading bibliography style file
 %\bibliographystyle{model1-num-names}
@@ -1226,4 +1168,3 @@ Such extensions would further strengthen the role of learning-based methods as d
 
 
 \end{document}
-

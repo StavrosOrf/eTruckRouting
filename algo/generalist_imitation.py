@@ -61,6 +61,7 @@ from algo.generalist_observation import GeneralistEnv, GraphObservation, Observa
 
 
 DEMONSTRATIONS_FILE = "train_demonstrations.json"
+CUSTOMER_DEMONSTRATIONS_FILE = "customer_demonstrations.json"  # customer-level choices (suite_v13)
 VALIDATION_FILE = "validation.json"
 NO_EXPERT = "none"
 _TRAIN_NAMESPACE = 1_000_000_000  # EVRoutingEnv.evaluation.artifacts.SEED_SPLIT_OFFSETS["validation"]
@@ -69,6 +70,9 @@ _TRAIN_NAMESPACE = 1_000_000_000  # EVRoutingEnv.evaluation.artifacts.SEED_SPLIT
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+
+
+BC_BALANCE = ("none", "class")
 
 
 @dataclass(frozen=True)
@@ -90,9 +94,14 @@ class ImitationConfig:
     dagger_beta_anneal_timesteps: int = 0
     dagger_max_states: int = 200_000
     dagger_deterministic: bool = False
+    # "class": every imitation minibatch draws the five problem classes equally often (suite_v13); "none":
+    # uniformly over the labelled states, so the classes with the most decisions dominate.
+    bc_balance: str = "none"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "dagger_expert", tuple(str(entry) for entry in self.dagger_expert))
+        if self.bc_balance not in BC_BALANCE:
+            raise ValueError(f"bc_balance must be one of {BC_BALANCE}")
         for name in ("bc_coefficient", "bc_coefficient_final"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
@@ -214,8 +223,14 @@ def demonstration_episodes(
     demonstrations: str | Path | None = None,
     references=None,
     max_decisions: int | None = None,
+    customer_problems: Sequence[str] = (),
 ) -> tuple[list[tuple[int, int, list[int]]], dict]:
     """Up to ``count`` non-failed episodes per problem as ``(problem index, seed, actions)``.
+
+    A problem named in ``customer_problems`` decides at the customer level (suite_v13): its rows come from
+    ``customer_demonstrations.json`` (customer choices, written by
+    ``scripts/campaigns/write_customer_demonstrations.py``), which must exist; the primitive rows of the bank and
+    the references cannot be replayed in that view.
 
     Rows come from ``demonstrations/<problem>/train_demonstrations.json`` when
     it exists, else from the reference table. Only seeds in that problem's
@@ -228,7 +243,11 @@ def demonstration_episodes(
     """
     episodes, sources = [], {}
     for position, problem in enumerate(problems):
-        path = Path(demonstrations) / problem.name / DEMONSTRATIONS_FILE if demonstrations else None
+        customer = problem.name in set(customer_problems)
+        filename = CUSTOMER_DEMONSTRATIONS_FILE if customer else DEMONSTRATIONS_FILE
+        path = Path(demonstrations) / problem.name / filename if demonstrations else None
+        if customer and (path is None or not path.exists()):
+            raise ValueError(f"{problem.name} decides at the customer level and needs {filename} under --demonstrations")
         if path is not None and path.exists():
             rows = read_rows(path)
             foreign = sorted({row["seed"] for row in rows if not 0 <= row["seed"] < _TRAIN_NAMESPACE})
@@ -545,6 +564,21 @@ STORE_META = "meta.json"
 STORE_INDEX = "index.npy"
 STORE_LABELS = "labels.npy"
 STORE_COUNTS = "counts.npy"
+STORE_CLASSES = "classes.npy"
+
+
+def observations_classes(observations: Sequence) -> np.ndarray:
+    """The problem class index (``algo.generalist_policy.PROBLEM_CLASSES``) of every observation.
+
+    A store or a concatenation answers from what it keeps; a plain list is read row by row.
+    """
+    if hasattr(observations, "classes"):
+        return observations.classes
+    from algo.generalist_policy import observation_classes
+
+    if not len(observations):
+        return np.zeros(0, dtype=np.int64)
+    return observation_classes([observation.context for observation in observations])
 
 
 def store_fingerprint(problems: Sequence, spec: ObservationSpec, episodes: Sequence[tuple[int, int, Sequence[int]]]) -> str:
@@ -556,6 +590,8 @@ def store_fingerprint(problems: Sequence, spec: ObservationSpec, episodes: Seque
     view = asdict(spec)
     if not view.get("long_wait_hours"):
         view.pop("long_wait_hours", None)  # a view without the long wait keeps its fingerprint (amendment 61)
+    if not view.get("customer_level"):
+        view.pop("customer_level", None)  # and one without customer-level problems (suite_v13)
     digest.update(json.dumps(view, sort_keys=True).encode())
     for problem, seed, actions in episodes:
         digest.update(json.dumps([int(problem), int(seed), [int(action) for action in actions]]).encode())
@@ -571,17 +607,23 @@ class ShardWriter:
         self.offsets: list[int] = []
         self.lengths: list[int] = []
         self.counts: list[tuple[int, int, int]] = []
+        self.contexts: list[np.ndarray] = []
 
     def append(self, observation: GraphObservation) -> None:
         data = pickle.dumps(observation, protocol=5)
         self.offsets.append(self._handle.tell())
         self.lengths.append(len(data))
         self.counts.append((len(observation.trucks), len(observation.tasks), len(observation.chargers)))
+        self.contexts.append(np.asarray(observation.context, dtype=np.float32))
         self._handle.write(data)
 
     def close(self) -> dict:
+        from algo.generalist_policy import observation_classes
+
         self._handle.close()
-        return {"file": self.path.name, "offsets": self.offsets, "lengths": self.lengths, "counts": self.counts}
+        classes = observation_classes(self.contexts).tolist() if self.contexts else []
+        return {"file": self.path.name, "offsets": self.offsets, "lengths": self.lengths, "counts": self.counts,
+                "classes": classes}
 
 
 def write_store(directory: Path, shards: Sequence[dict], labels: Sequence[int], fingerprint: str, coverage: dict) -> None:
@@ -599,6 +641,9 @@ def write_store(directory: Path, shards: Sequence[dict], labels: Sequence[int], 
     if all("counts" in shard for shard in shards):
         counts = [row for shard in shards for row in shard["counts"]]
         np.save(directory / STORE_COUNTS, np.asarray(counts, dtype=np.int64).reshape(-1, 3))
+    if all("classes" in shard for shard in shards):
+        classes = [row for shard in shards for row in shard["classes"]]
+        np.save(directory / STORE_CLASSES, np.asarray(classes, dtype=np.int64))
     (directory / STORE_META).write_text(json.dumps({
         "fingerprint": fingerprint, "count": int(len(index)), "files": [shard["file"] for shard in shards],
         "coverage": coverage, "bytes": int(index[:, 2].sum()) if len(index) else 0,
@@ -627,8 +672,34 @@ class ObservationStore(Sequence):
         if len(self.index) != len(self.labels) or len(self.index) != int(meta["count"]):
             raise ValueError(f"{self.directory} is inconsistent")
         self._counts: np.ndarray | None = None
+        self._classes: np.ndarray | None = None
         self._descriptors: dict[int, int] = {}
         self._pid: int | None = None
+
+    @property
+    def classes(self) -> np.ndarray:
+        """The problem class index of every observation (from ``classes.npy``, else read once and kept there)."""
+        if self._classes is None:
+            path = self.directory / STORE_CLASSES
+            if path.exists():
+                self._classes = np.load(path).reshape(-1)
+            else:
+                from algo.generalist_policy import observation_classes
+
+                contexts: list[np.ndarray] = []
+                for start in range(0, len(self), 512):
+                    contexts.extend(item.context for item in self.read_many(range(start, min(start + 512, len(self)))))
+                self._classes = observation_classes(contexts) if contexts else np.zeros(0, dtype=np.int64)
+                try:
+                    temporary = self.directory / f"{STORE_CLASSES}.{os.getpid()}.tmp"
+                    with temporary.open("wb") as handle:
+                        np.save(handle, self._classes)
+                    os.replace(temporary, path)
+                except OSError:
+                    pass  # a read-only store: the classes live in this process only
+            if len(self._classes) != len(self.index):
+                raise ValueError(f"{self.directory} holds classes for another number of observations")
+        return self._classes
 
     @property
     def counts(self) -> np.ndarray:
@@ -710,6 +781,15 @@ class _Concatenated(Sequence):
         self.parts = [part for part in parts if len(part)]
         self.bounds = np.cumsum([0, *(len(part) for part in self.parts)])
         self._counts: np.ndarray | None = None
+        self._classes: np.ndarray | None = None
+
+    @property
+    def classes(self) -> np.ndarray:
+        """The problem class index of every member."""
+        if self._classes is None:
+            parts = [observations_classes(part) for part in self.parts]
+            self._classes = np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
+        return self._classes
 
     @property
     def counts(self) -> np.ndarray:
@@ -818,13 +898,34 @@ class ImitationData:
             self._flat = (_Concatenated(parts), labels)
         return self._flat
 
-    def sample(self, generator: np.random.Generator, size: int) -> tuple[list[GraphObservation], np.ndarray]:
-        """A uniform minibatch, with replacement, over every labelled state."""
+    def sample(
+        self, generator: np.random.Generator, size: int, balance: str = "none",
+    ) -> tuple[list[GraphObservation], np.ndarray]:
+        """A minibatch, with replacement: uniform over every labelled state, or (``balance="class"``) a class drawn
+        uniformly among those present for each row, then a state of that class."""
         observations, labels = self.flat()
         if not len(labels):
             raise ValueError("the imitation set is empty")
-        rows = generator.integers(0, len(labels), size=int(size))
+        if balance == "class":
+            rows = balanced_rows(observations_classes(observations), generator, int(size))
+        else:
+            rows = generator.integers(0, len(labels), size=int(size))
         return gather_observations(observations, rows), labels[rows]
+
+
+def balanced_rows(classes: np.ndarray, generator: np.random.Generator, size: int) -> np.ndarray:
+    """``size`` row positions: a class uniformly among those in ``classes``, then a row of it uniformly."""
+    present, inverse = np.unique(np.asarray(classes), return_inverse=True)
+    members = [np.flatnonzero(inverse == index) for index in range(len(present))]
+    chosen = generator.integers(0, len(present), size=size)
+    return np.asarray([members[group][generator.integers(0, len(members[group]))] for group in chosen], dtype=np.int64)
+
+
+def class_weights(classes: np.ndarray) -> np.ndarray:
+    """Per row, 1 / (number of classes present x the row's class share): every class weighs the same, mean 1."""
+    classes = np.asarray(classes)
+    present, inverse, counts = np.unique(classes, return_inverse=True, return_counts=True)
+    return (len(classes) / (len(present) * counts[inverse])).astype(np.float64)
 
 
 # ---------------------------------------------------------------------------

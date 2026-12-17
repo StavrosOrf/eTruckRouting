@@ -386,6 +386,30 @@ RECIPES = {
     "broad_free_own_hinge45_wait": [*FREE_OWN, *HOURS_HINGE_45, *LONG_WAIT],
     "broad_free_own_hinge45_cost": [*FREE_OWN, *HOURS_HINGE_45, *WAIT_COST],
 }
+# suite_v13 (amendment 65, user decisions 2026-11-29): one encoder trained by imitation, then frozen, and one action
+# head and critic per problem class fine-tuned by its own PPO run. Stage I (``cls_imitation``) is FREE_OWN with class
+# heads and critics, class-balanced imitation, the 2 h long wait from the start (the action statistics are frozen
+# afterwards, so it cannot be widened in later) and train seeds 0-255 only (256-511 stay new for the class runs);
+# it stops after its first PPO update, and only its state after the imitation stage is used.
+CLASS_IMITATION = [
+    *with_values(FREE_OWN, {"--critic-heads": ["class"]}), "--actor-heads", "class", "--bc-balance", "class",
+    "--long-wait-hours", "2", "--train-scenarios", "256",
+]
+CLASS_UPDATES = 39  # 3 critic warm-up updates included, as in suite_v9 to suite_v12
+CLASS_ENVS = 45  # sub-environments of a class run: the multiple of its problem count nearest this
+CLASS_ROLLOUT_STEPS = 512  # BIGBATCH
+# Stage II: the class's reward on top of FREE_OWN's (fleet hours count: amendment 54). Drayage keeps the arm
+# confirmed on 5 of 5 seeds (amendment 64); same-day the calibrated hinge (amendment 56); long haul the static
+# score with the planner's score on the seed taken off (FREE's --planner-baseline), hours already in it.
+CLASS_REWARD = {
+    "drayage": ["--hours-excess-penalty", "8", "--hours-excess-margin", "0.045", "--hours-excess-reference", BKS_DIR,
+                "--wait-cost", "0.01"],
+    "sameday": ["--hours-excess-penalty", "8", "--hours-excess-margin", "0.03", "--hours-excess-reference", BKS_DIR],
+    "lh_plain": [], "lh_congested": [], "lh_hos": [],
+}
+CLASS_RUN = with_values(CLASS_IMITATION, {
+    "--pretrain-epochs": ["0"], "--dagger-pretrain-rounds": ["0"], "--train-scenarios": ["512"],
+})
 SCREEN = ("base", "fleet", "paired", "full", "full_bks", "full_bks_retained", "full_dagger")
 STATIC = tuple(name for name in PROBLEMS if name not in DYNAMIC)
 SLURM = {
@@ -406,7 +430,10 @@ SLURM = {
     "max_concurrent": 20,  # this campaign's share of the 30-allocation cap
 }
 BKS_FILES = ("validation.json", "train_demonstrations.json")
-BKS_OPTIONAL = ("summary.json", "train_demonstrations_summary.json", "plans_train.json", "plans_validation.json")
+BKS_OPTIONAL = (
+    "summary.json", "train_demonstrations_summary.json", "plans_train.json", "plans_validation.json",
+    "customer_demonstrations.json",  # customer-level long haul (suite_v13)
+)
 PLAN_FILES = ("plans_train.json", "plans_validation.json")
 SLOT_COSTS = "slot_costs.json"  # optional, in the campaign directory (see ``train``)
 
@@ -456,9 +483,47 @@ def with_experts(flags: list[str], experts: list[str]) -> list[str]:
     return replaced
 
 
+def class_arms(problems, customer_level=(), imitation_only=()) -> list[tuple[str, list[str]]]:
+    """The arms of the ``classes`` set: ``cls_imitation``, one ``cls_<class>`` per class present, ``cls_assembled``.
+
+    A class run warm-starts from its seed's ``cls_imitation`` (``pretrained.pt``, the policy after the imitation
+    stage), takes that run's DAgger states of its own problems, trains only its class's heads on its class's
+    problems with the encoder frozen, on train seeds 0-511, for ``CLASS_UPDATES`` updates of ``CLASS_ENVS``-ish
+    sub-environments. ``cls_assembled`` is not trained: ``assemble`` writes it from the others. A class in
+    ``imitation_only`` gets no run: it keeps its imitation head (amendment 66: congested stations, P0a).
+    """
+    from algo.generalist_policy import PROBLEM_CLASSES
+    from algo.generalist_ppo import problem_category
+
+    customer = ["--customer-level", *customer_level] if customer_level else []
+    groups: dict[str, list[str]] = {}
+    for name in problems:
+        groups.setdefault(problem_category(name), []).append(name)
+    chosen = [("cls_imitation", [*CLASS_IMITATION, *customer])]
+    unknown = sorted(set(imitation_only) - set(PROBLEM_CLASSES))
+    if unknown:
+        raise SystemExit(f"--imitation-only-classes names unknown classes {unknown}")
+    for klass in PROBLEM_CLASSES:
+        names = groups.get(klass)
+        if not names or klass in imitation_only:
+            continue
+        envs = len(names) * max(1, round(CLASS_ENVS / len(names)))
+        schedule = CLASS_UPDATES * envs * CLASS_ROLLOUT_STEPS
+        chosen.append((f"cls_{klass}", [
+            *CLASS_RUN, *customer, *CLASS_REWARD[klass],
+            "--freeze-encoder", "--train-classes", klass, "--train-problems", *names, "--validation-problems", "trained",
+            "--num-envs", str(envs), "--schedule-timesteps", str(schedule), "--total-timesteps", str(schedule),
+            "--stop-after-timesteps", str(schedule),
+            "--init-from", "{training}/cls_imitation_s{seed}", "--init-prefix", "pretrained",
+            "--imitation-archive-from", "{training}/cls_imitation_s{seed}/training_update0.pt",
+        ]))
+    chosen.append(("cls_assembled", []))
+    return chosen
+
+
 def arms_for(
     arm_set: str, recipe: str, seeds: int, bks: str | None = None, arms: list[str] | None = None,
-    problems=None, dynamic=DYNAMIC,
+    problems=None, dynamic=DYNAMIC, training: str | None = None, customer_level=(), imitation_only=(),
 ) -> list[dict]:
     """The runs of an arm set; ``{bks}`` in a recipe becomes the frozen BKS copy.
 
@@ -468,6 +533,8 @@ def arms_for(
     """
     problems = list(PROBLEMS if problems is None else problems)
     experts = expert_flags(problems, dynamic)
+    if customer_level and arm_set != "classes":
+        raise SystemExit("--customer-level belongs to the classes arm set")
     if arm_set == "screen":
         chosen = [(name, RECIPES[name]) for name in SCREEN]
     elif arm_set == "named":
@@ -485,6 +552,10 @@ def arms_for(
         ]
     elif arm_set == "specialists":
         chosen = [(f"{recipe}_only_{name}", [*RECIPES[recipe], "--train-problems", name]) for name in problems]
+    elif arm_set == "classes":
+        if training is None:
+            raise SystemExit("the classes arm set needs the campaign's training folder")
+        chosen = class_arms(problems, customer_level, imitation_only)
     else:
         raise ValueError(f"unknown arm set {arm_set!r}")
     runs = []
@@ -497,11 +568,36 @@ def arms_for(
                     flag.replace(":longhaul_plan", ":longhaul_cached") if "=algo.generalist_experts:" in flag else flag
                     for flag in flags
                 ]
+            if "--customer-level" in flags:
+                # Customer-level problems are labelled with customer choices (suite_v13).
+                from algo.generalist_customer_level import parse_customer_level
+                from algo.generalist_ppo import problem_category
+
+                levels = set(parse_customer_level(customer_level))
+                flags = [
+                    flag.split("=", 1)[0] + "=algo.generalist_experts:longhaul_customer"
+                    if "=algo.generalist_experts:longhaul_" in flag and problem_category(flag.split("=", 1)[0]) in levels
+                    else flag
+                    for flag in flags
+                ]
+            if name.startswith("cls_") and "--train-problems" in flags:
+                # A class run's teachers are its own problems' (the trainer refuses experts of untrained problems).
+                start = flags.index("--train-problems") + 1
+                trained = set()
+                while start < len(flags) and not flags[start].startswith("--"):
+                    trained.add(flags[start])
+                    start += 1
+                flags = [flag for flag in flags
+                         if not ("=algo.generalist_experts:" in flag and flag.split("=", 1)[0] not in trained)]
             flags = [flag.replace(BKS_DIR, bks) if bks else flag for flag in flags]
+            flags = [flag.replace("{training}", training) if training else flag for flag in flags]
             flags = [flag.replace("{seed}", str(seed)) for flag in flags]
             if any(BKS_DIR in flag for flag in flags):
                 raise SystemExit(f"arm {name!r} needs best-known solutions: prepare --bks-from DIR")
-            runs.append({"name": f"{name}_s{seed}", "arm": name, "seed": seed, "flags": flags})
+            run = {"name": f"{name}_s{seed}", "arm": name, "seed": seed, "flags": flags}
+            if name == "cls_assembled":
+                run["assembled"] = True  # written by ``assemble``, never trained
+            runs.append(run)
     return runs
 
 
@@ -544,6 +640,8 @@ def prepare(
     train_seeds: int = SEEDS["train"],
     exclude: list[str] | None = None,
     num_envs: int | None = None,
+    customer_level: list[str] | None = None,
+    imitation_only: list[str] | None = None,
 ) -> None:
     if (destination / "manifest.json").exists():
         raise FileExistsError(f"immutable campaign already exists: {destination}")
@@ -576,7 +674,18 @@ def prepare(
             raise SystemExit(f"{bks_from} lacks best-known solutions {lacking}")
     bks = str(destination / "bks") if bks_from is not None else None
     # Refused arms leave nothing behind.
-    runs = arms_for(arm_set, recipe, seeds, bks=bks, arms=arms, problems=names, dynamic=dynamic)
+    runs = arms_for(arm_set, recipe, seeds, bks=bks, arms=arms, problems=names, dynamic=dynamic,
+                    training=str(destination / "training"), customer_level=tuple(customer_level or ()),
+                    imitation_only=tuple(imitation_only or ()))
+    if arm_set == "classes" and bks_from is not None and customer_level:
+        from algo.generalist_customer_level import parse_customer_level
+        from algo.generalist_ppo import problem_category
+
+        levels = set(parse_customer_level(customer_level))
+        lacking = [name for name in static if problem_category(name) in levels
+                   and not (bks_from / name / "customer_demonstrations.json").is_file()]
+        if lacking:
+            raise SystemExit(f"customer-level problems need customer_demonstrations.json in {bks_from}: {lacking}")
     if any("--plan-conditioned" in run["flags"] for run in runs):
         lacking = [f"{name}/{file}" for name in static for file in PLAN_FILES if not (bks_from / name / file).is_file()]
         if lacking:
@@ -646,6 +755,8 @@ def prepare(
         "bks_from": str(bks_from) if bks_from is not None else None,
         "bks": bks,
         "probes_enabled": bool(probes),
+        **({"customer_level": list(customer_level)} if customer_level else {}),
+        **({"imitation_only_classes": list(imitation_only)} if imitation_only else {}),
     })
     print(destination, flush=True)
 
@@ -785,6 +896,8 @@ def train(destination: Path, run_index: int, budget: int, device: str | None, bu
     """Train one run; with ``build_store_only`` only replay its demonstrations into the campaign's shared store."""
     manifest = read_manifest(destination)
     run = manifest["runs"][run_index]
+    if run.get("assembled"):
+        raise SystemExit(f"{run['name']} is written by assemble, not trained")
     if not build_store_only and completed_run(destination, run, budget):
         print(f"{run['name']} already reached {budget}", flush=True)
         return
@@ -872,6 +985,12 @@ FORKED_ARMS = {
 
 
 def awaiting_fork(destination: Path, run: dict) -> bool:
+    """A run that must not start yet: a forked run without its training.pt, a class run before its imitation stage."""
+    if run.get("assembled"):
+        return True  # written by ``assemble``, never submitted
+    if run["arm"].startswith("cls_") and run["arm"] != "cls_imitation":
+        source = destination / "training" / f"cls_imitation_s{run['seed']}" / FORK_STATE
+        return not source.exists() and not (destination / "training" / run["name"] / "training.pt").exists()
     return run["arm"] in FORKED_ARMS and not (destination / "training" / run["name"] / "training.pt").exists()
 
 
@@ -912,6 +1031,98 @@ def fork(destination: Path, source_arm: str, target_arm: str) -> list[str]:
         print(f"{run['name']}: forked from {source.name} ({digest[:12]})", flush=True)
         forked.append(run["name"])
     return forked
+
+
+def add_arm(destination: Path, from_arm: str, arm: str, seeds: list[int],
+            changes: dict[str, list[str] | None]) -> list[str]:
+    """Append one run of ``arm`` per seed to the manifest: the same-seed ``from_arm`` run with ``changes`` applied
+    to its flags (``with_values``; a flag not there is added). For a later variant of a registered arm (amendment
+    71: the drayage class run with another wait cost, a second assembled file); every existing run, its flags and
+    its index are left as they are. ``arm`` must extend ``from_arm``'s name (``cls_drayage`` -> ``cls_drayage_wc5``)
+    so that the class of a class run and the hold of an assembled run carry over. Returns the names added.
+    """
+    if arm == from_arm or not arm.startswith(from_arm):
+        raise SystemExit(f"the new arm {arm!r} must extend {from_arm!r}'s name")
+    manifest = read_manifest(destination)
+    present = {run["arm"] for run in manifest["runs"]}
+    if arm in present:
+        raise SystemExit(f"the manifest already has runs of {arm!r}")
+    sources = {run["seed"]: run for run in manifest["runs"] if run["arm"] == from_arm}
+    missing = sorted(set(seeds) - set(sources))
+    if missing:
+        raise SystemExit(f"{from_arm!r} has no run for seeds {missing}")
+    added = []
+    for seed in seeds:
+        source = sources[seed]
+        run = {**source, "name": f"{arm}_s{seed}", "arm": arm, "flags": with_values(source["flags"], changes),
+               "derived_from": source["name"], "changes": changes}
+        manifest["runs"].append(run)
+        added.append(run["name"])
+    write_json(destination / "manifest.json", manifest)
+    print(f"added {added} (indices {len(manifest['runs']) - len(added)}-{len(manifest['runs']) - 1}) from {from_arm}"
+          f" with {changes}", flush=True)
+    return added
+
+
+def assemble(destination: Path, seed: int, heads: dict[str, str], out_arm: str = "cls_assembled") -> Path:
+    """Write ``<out_arm>_s<seed>``: the imitation run's encoder with, per class, an RL head or its imitation head.
+
+    ``heads`` maps every class present to ``"rl"`` (the class run ``cls_<class>``'s ``final``: the registered
+    checkpoint), to another run of that class (an arm ``cls_<class>_<variant>`` added by ``add_arm``, its
+    ``final``) or to ``"imitation"`` (``cls_imitation_s<seed>``'s ``pretrained``, the policy after the imitation
+    stage). ``out_arm`` is an assembled arm of the manifest (``cls_assembled`` or one added by ``add_arm``).
+    Refused unless every chosen run's encoder, input statistics and other classes' heads equal the imitation
+    policy's bit for bit (the frozen digest's promise), and the configurations agree. The result is one weights
+    file, ``best.pt`` (and ``final.pt``), with ``assembly.json`` naming each source and its sha256.
+    """
+    import hashlib
+
+    import torch
+
+    from algo.generalist_policy import PROBLEM_CLASSES, GeneralistActorCritic
+
+    manifest = read_manifest(destination)
+    runs = {run["arm"]: run for run in manifest["runs"] if run["seed"] == int(seed)}
+    target = runs.get(out_arm)
+    if target is None or not target.get("assembled") or "cls_imitation" not in runs:
+        raise SystemExit(f"{destination} has no assembled arm {out_arm!r} with an imitation run for seed {seed}")
+    training = destination / "training"
+    base_dir = training / runs["cls_imitation"]["name"]
+    base = GeneralistActorCritic.load(base_dir, prefix="pretrained")
+    present = sorted(klass for klass in PROBLEM_CLASSES if f"cls_{klass}" in runs)
+    if sorted(heads) != present:
+        raise SystemExit(f"give every class {present} as CLASS=rl, CLASS=imitation or CLASS=<its arm>, not {heads}")
+    state = {key: value.clone() for key, value in base.state_dict().items()}
+    record = {"seed": int(seed), "imitation": str(base_dir / "pretrained.pt"), "heads": {}}
+    record["imitation_sha256"] = hashlib.sha256((base_dir / "pretrained.pt").read_bytes()).hexdigest()
+    for klass, choice in sorted(heads.items()):
+        if choice == "imitation":
+            record["heads"][klass] = {"source": "imitation"}
+            continue
+        arm = f"cls_{klass}" if choice == "rl" else choice
+        if arm not in runs or not (arm == f"cls_{klass}" or arm.startswith(f"cls_{klass}_")) or runs[arm].get("assembled"):
+            raise SystemExit(f"{klass}={choice}: no run of class {klass} for seed {seed}")
+        run_dir = training / runs[arm]["name"]
+        trained = GeneralistActorCritic.load(run_dir, prefix="final")
+        if trained.config != base.config:
+            raise SystemExit(f"{run_dir.name} has another policy configuration than {base_dir.name}")
+        own = (f"action_heads.{klass}.", f"value_heads.{klass}.")
+        for key, value in trained.state_dict().items():
+            if key.startswith(own):
+                state[key] = value.clone()
+            elif not torch.equal(value, base.state_dict()[key]):
+                raise SystemExit(f"{run_dir.name} changed {key}, which its run had to keep frozen; nothing assembled")
+        record["heads"][klass] = {"arm": arm, "source": str(run_dir / "final.pt"),
+                                  "sha256": hashlib.sha256((run_dir / "final.pt").read_bytes()).hexdigest()}
+    policy = GeneralistActorCritic(base.config)
+    policy.load_state_dict(state)
+    out = training / target["name"]
+    out.mkdir(parents=True, exist_ok=True)
+    for prefix in ("best", "final"):
+        policy.save(out, prefix=prefix)
+    write_json(out / "assembly.json", record)
+    print(f"{out}: " + ", ".join(f"{klass} {choice}" for klass, choice in sorted(heads.items())), flush=True)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1366,6 +1577,7 @@ def decision_from(
     safety_mask: bool, safety_margin: float | None, search: str | None = None, k: int = 4, n: int = 16,
     retire_guard: bool = False, checkpoint: str | None = None, batch: int | None = None, public_wake: bool = False,
     count: int | None = None, first: int | None = None, plan_gate: float | None = None,
+    problems: list[str] | None = None,
 ) -> dict | None:
     if plan_gate is not None and not plan_gate >= 0.0:
         raise SystemExit("--plan-gate needs a margin >= 0 (inf follows the planner wherever it can)")
@@ -1395,6 +1607,9 @@ def decision_from(
         settings.update(plan_gate=float(plan_gate))
     if search:
         settings.update(search=search, k=int(k) if search == "lookahead" else None, n=int(n) if search == "best_of_n" else None)
+    if problems:
+        # Only these problems (a class run's own: its other heads are the imitation run's, bit for bit).
+        settings.update(problems=sorted(set(problems)))
     return settings or None
 
 
@@ -1484,6 +1699,11 @@ def evaluate(
     if decision:
         write_decision(folder / tag, decision)
     applied = apply_decision(folder / tag)
+    if applied.get("problems"):
+        unknown = sorted(set(applied["problems"]) - {problem.name for problem in problems})
+        if unknown:
+            raise SystemExit(f"the tag's problems {unknown} are not in the campaign")
+        problems = [problem for problem in problems if problem.name in set(applied["problems"])]
     if applied:
         print(f"decision-time settings ({tag}): {applied}", flush=True)
     envs_per_problem = applied.get("envs_per_problem", envs_per_problem)
@@ -1745,7 +1965,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("prepare")
     command.add_argument("--directory", type=Path, default=DEFAULT)
-    command.add_argument("--arm-set", default="screen", choices=["screen", "named", "lopo", "specialists"])
+    command.add_argument("--arm-set", default="screen", choices=["screen", "named", "lopo", "specialists", "classes"])
     command.add_argument("--arms", nargs="*", default=None, help="named: the recipes to run, in this order.")
     command.add_argument("--recipe", default="full", choices=sorted(RECIPES))
     command.add_argument("--seeds", type=int, default=3)
@@ -1765,6 +1985,10 @@ def main() -> None:
                          help="Leave these problems of --problems-dir out of the campaign (recorded in the manifest).")
     command.add_argument("--num-envs", type=int, default=None,
                          help="Sub-environments per rollout step (frozen in common_flags; a multiple of the problem count).")
+    command.add_argument("--customer-level", nargs="*", default=(), metavar="CLASS[:RULE]",
+                         help="classes arm set: long-haul classes deciding at the customer level (suite_v13, P0a).")
+    command.add_argument("--imitation-only-classes", nargs="*", default=(), metavar="CLASS",
+                         help="classes arm set: classes without a class run (they keep their imitation head).")
     command = commands.add_parser("references")
     command.add_argument("--directory", type=Path, default=DEFAULT)
     group = command.add_mutually_exclusive_group(required=True)
@@ -1792,6 +2016,18 @@ def main() -> None:
     command.add_argument("--directory", type=Path, default=DEFAULT)
     command.add_argument("--from-arm", required=True)
     command.add_argument("--to-arm", required=True)
+    command = commands.add_parser("assemble", help="One weights file from the imitation encoder and the chosen class heads.")
+    command.add_argument("--directory", type=Path, default=DEFAULT)
+    command.add_argument("--seed", type=int, required=True)
+    command.add_argument("--heads", nargs="+", required=True, metavar="CLASS=rl|imitation|ARM")
+    command.add_argument("--out-arm", default="cls_assembled", help="the assembled arm to write (default cls_assembled)")
+    command = commands.add_parser("add-arm", help="Append a variant of a registered arm (its runs' flags changed).")
+    command.add_argument("--directory", type=Path, default=DEFAULT)
+    command.add_argument("--from-arm", required=True)
+    command.add_argument("--arm", required=True)
+    command.add_argument("--seeds", type=int, nargs="+", required=True)
+    command.add_argument("--set", nargs="*", default=[], metavar="FLAG=VALUE[,VALUE]",
+                         help="flag without its dashes, e.g. wait-cost=0.05; FLAG= removes the flag")
     command = commands.add_parser("train-pack", help="Several runs in one allocation, each on its own GPU and CPU slice.")
     command.add_argument("--directory", type=Path, default=DEFAULT)
     command.add_argument("--runs", type=_indices, required=True, help="Comma-separated indices into manifest runs.")
@@ -1845,6 +2081,8 @@ def main() -> None:
     command.add_argument("--plan-gate", type=float, default=None, metavar="MARGIN",
                          help="evaluate: take the planner's own action unless the policy's choice is MARGIN nats more "
                               "likely (0 = the policy alone, inf = the planner wherever it can), frozen in <tag>/decision.json.")
+    command.add_argument("--problems", nargs="*", default=None, metavar="PROBLEM",
+                         help="evaluate: only these campaign problems, frozen in <tag>/decision.json (class runs).")
     command.add_argument("--search", default=None, choices=["lookahead", "best_of_n"],
                          help="evaluate: decision-time search on the static problems (track A).")
     command.add_argument("--search-k", type=int, default=4, help="lookahead: candidates per decision.")
@@ -1868,6 +2106,8 @@ def main() -> None:
     command.add_argument("--public-wake", action="store_true", help="A waiting truck's wake-up from public information only.")
     command.add_argument("--plan-gate", type=float, default=None, metavar="MARGIN",
                          help="The planner's own action unless the policy's choice is MARGIN nats more likely.")
+    command.add_argument("--problems", nargs="*", default=None, metavar="PROBLEM",
+                         help="evaluate: only these campaign problems, frozen in <tag>/decision.json (class runs).")
     command.add_argument("--search", default=None, choices=["lookahead", "best_of_n"], help="Decision-time search (track A).")
     command.add_argument("--search-k", type=int, default=4)
     command.add_argument("--search-n", type=int, default=16)
@@ -1887,6 +2127,7 @@ def main() -> None:
             bks_from=bks_from, probes=arguments.probes, arms=arguments.arms, schedule=arguments.schedule,
             problems_dir=arguments.problems_dir.resolve(), train_seeds=arguments.train_seeds,
             exclude=list(arguments.exclude), num_envs=arguments.num_envs,
+            customer_level=list(arguments.customer_level), imitation_only=list(arguments.imitation_only_classes),
         )
     elif arguments.command == "references":
         if arguments.tasks is not None:
@@ -1901,6 +2142,14 @@ def main() -> None:
         train(destination, arguments.run, arguments.budget, arguments.device)
     elif arguments.command == "fork":
         fork(arguments.directory, arguments.from_arm, arguments.to_arm)
+    elif arguments.command == "assemble":
+        assemble(destination, arguments.seed, dict(item.split("=", 1) for item in arguments.heads), arguments.out_arm)
+    elif arguments.command == "add-arm":
+        changes = {}
+        for item in arguments.set:
+            flag, _, value = item.partition("=")
+            changes["--" + flag.lstrip("-")] = value.split(",") if value else None
+        add_arm(destination, arguments.from_arm, arguments.arm, arguments.seeds, changes)
     elif arguments.command == "train-pack":
         train_pack(destination, arguments.runs, arguments.budget, arguments.runs_per_gpu, arguments.device)
     elif arguments.command == "demonstrations":
@@ -1917,6 +2166,7 @@ def main() -> None:
                 arguments.safety_mask, arguments.safety_margin, arguments.search, arguments.search_k, arguments.search_n,
                 arguments.retire_guard, arguments.checkpoint, arguments.eval_batch, arguments.public_wake,
                 count=arguments.count, first=arguments.first_seed, plan_gate=arguments.plan_gate,
+                problems=arguments.problems,
             ),
         )
     elif arguments.command == "evaluate":
@@ -1926,7 +2176,7 @@ def main() -> None:
             decision=decision_from(
                 arguments.safety_mask, arguments.safety_margin, arguments.search, arguments.search_k, arguments.search_n,
                 arguments.retire_guard, arguments.checkpoint, arguments.eval_batch, arguments.public_wake,
-                plan_gate=arguments.plan_gate,
+                plan_gate=arguments.plan_gate, problems=arguments.problems,
             ),
         )
     else:

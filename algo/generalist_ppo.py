@@ -37,6 +37,7 @@ Differences from :mod:`algo.canonical_ppo`, which trains on one configuration:
 from __future__ import annotations
 
 import gc
+import hashlib
 import math
 import multiprocessing.connection
 import random
@@ -926,6 +927,7 @@ class GeneralistPPO:
         self.reward = reward
         self.reward_changed_on_resume: dict | None = None  # set by load_training when a fork changed the reward
         self.long_wait_added_on_resume = False  # set by load_training when a fork added the long wait
+        self.frozen_classes: tuple[str, ...] = ()  # set by ``freeze``
         self.device = torch.device(device)
         self.imitation = imitation
         torch.manual_seed(ppo_config.seed)
@@ -980,6 +982,47 @@ class GeneralistPPO:
         # Whether each sub-environment's current observation opens an episode.
         self._fresh = np.ones(ppo_config.num_envs, dtype=bool)
 
+    # -- freezing (suite_v13) -----------------------------------------------
+
+    def freeze(self, classes: Sequence[str]) -> None:
+        """Train only the action and value heads of ``classes``; every other weight and the input statistics stay.
+
+        Needs class actor and class critic heads. Run before ``load_training`` (the optimizer is rebuilt over
+        the trainable tensors, so a resumed optimizer state must come from a run frozen the same way).
+        """
+        from algo.generalist_policy import PROBLEM_CLASSES
+
+        if self.policy_config.actor_heads != "class" or self.policy_config.critic_heads != "class":
+            raise ValueError("freezing to classes needs --actor-heads class and --critic-heads class")
+        classes = tuple(dict.fromkeys(str(name) for name in classes))
+        unknown = sorted(set(classes) - set(PROBLEM_CLASSES))
+        if not classes or unknown:
+            raise ValueError(f"--train-classes must name some of {PROBLEM_CLASSES}, got {list(classes)}")
+        keep = tuple(f"{kind}.{name}." for kind in ("action_heads", "value_heads") for name in classes)
+        for name, parameter in self.policy.named_parameters():
+            parameter.requires_grad_(name.startswith(keep))
+        self.frozen_classes = classes
+        self.policy.encoder_frozen = True
+        self._parameters = [parameter for parameter in self.policy.parameters() if parameter.requires_grad]
+        self._actor_parameters = [
+            parameter for name, parameter in self.policy.named_parameters()
+            if parameter.requires_grad and not name.startswith(_CRITIC_PREFIXES)
+        ]
+        self.optimizer = torch.optim.Adam(self._optimizer_groups(), lr=self.config.learning_rate, eps=1e-5)
+
+    def frozen_digest(self) -> str | None:
+        """sha256 over every entry of the policy's state that this run may not change (``None`` when nothing is frozen)."""
+        if not self.frozen_classes:
+            return None
+        trainable = {name for name, parameter in self.policy.named_parameters() if parameter.requires_grad}
+        digest = hashlib.sha256()
+        for name, tensor in sorted(self.policy.state_dict().items()):
+            if name in trainable:
+                continue
+            digest.update(name.encode())
+            digest.update(tensor.detach().to("cpu").contiguous().numpy().tobytes())
+        return digest.hexdigest()
+
     # -- interaction -------------------------------------------------------
 
     def learn(self, progress_callback: Callable[[dict], bool] | None = None) -> list[dict]:
@@ -1029,6 +1072,8 @@ class GeneralistPPO:
         rates = {"gate": config.gate_learning_rate, "critic": config.critic_learning_rate}
         members: dict[str, list] = {"actor": [], "gate": [], "critic": []}
         for name, parameter in self.policy.named_parameters():
+            if not parameter.requires_grad:
+                continue  # frozen (suite_v13): no optimizer state
             kind = "gate" if name.startswith("margin_head.") else "critic" if name.startswith(_CRITIC_PREFIXES) else "actor"
             members[kind if rates.get(kind) is not None else "actor"].append(parameter)
         groups = []
@@ -1286,7 +1331,7 @@ class GeneralistPPO:
                     if warming:
                         for parameter in self._actor_parameters:
                             parameter.grad = None  # the optimizer skips it and keeps its moments
-                    nn.utils.clip_grad_norm_(self.policy.parameters(), config.max_grad_norm)
+                    nn.utils.clip_grad_norm_(self._parameters, config.max_grad_norm)
                     self.optimizer.step()
                 losses["approx_kl"].append(sums["kl"] / size)
                 losses["policy_loss"].append(sums["policy"] / size)
@@ -1340,18 +1385,23 @@ class GeneralistPPO:
         Returns the minibatch's mean loss and accuracy. The labelled states are
         scored in chunks the device can hold, like every other minibatch.
         """
-        observations, labels = self.imitation_data.sample(self._bc_rng, self.imitation.bc_batch_size)
+        observations, labels = self.imitation_data.sample(
+            self._bc_rng, self.imitation.bc_batch_size, balance=self.imitation.bc_balance,
+        )
         size = len(labels)
         sums = self._labelled_sums(observations, labels, scale / size)
         return sums["loss"] / size, sums["correct"] / size
 
-    def _labelled_sums(self, observations: Sequence[GraphObservation], labels, scale: float | None) -> dict:
+    def _labelled_sums(self, observations: Sequence[GraphObservation], labels, scale: float | None,
+                       weights: np.ndarray | None = None) -> dict:
         """Cross-entropy sum and correct count of labelled observations, scored in chunks the device can hold.
 
         With ``scale`` the gradient of ``scale`` times the cross-entropy sum is
-        added to ``.grad``; with ``None`` nothing is differentiated.
+        added to ``.grad``; with ``None`` nothing is differentiated. ``weights``
+        (one per observation) weigh each row's cross-entropy in the sum.
         """
         target = torch.as_tensor(np.asarray(labels), dtype=torch.long, device=self.device)
+        weight = None if weights is None else torch.as_tensor(np.asarray(weights), dtype=torch.float32, device=self.device)
 
         spec = self.policy_config.observation_spec
 
@@ -1360,7 +1410,10 @@ class GeneralistPPO:
             # A long-wait policy is taught the teacher's choice without its long wait (amendment 61).
             states = [imitation_view(observations[int(position)], spec) for position in chunk]
             logits = self.policy(collate(states, self.device)).logits
-            loss = F.cross_entropy(logits, target[at], reduction="sum")
+            if weight is None:
+                loss = F.cross_entropy(logits, target[at], reduction="sum")
+            else:
+                loss = (F.cross_entropy(logits, target[at], reduction="none") * weight[at]).sum()
             sums = {"loss": float(loss.item()), "correct": float((logits.argmax(dim=-1) == target[at]).sum().item())}
             if scale is None:
                 return (), sums
@@ -1376,14 +1429,21 @@ class GeneralistPPO:
         return sums
 
     def _observe(self, observations: Sequence[GraphObservation], counts=None) -> None:
-        """Fold observations into the input statistics, in chunks the device can hold."""
-        if not len(observations):
+        """Fold observations into the input statistics, in chunks the device can hold (never when frozen)."""
+        if not len(observations) or self.frozen_classes:
             return
         counts = node_counts(observations) if counts is None else counts
+        spec = self.policy_config.observation_spec
+        width = feature_dims(spec)["action"]
         for chunk in self.budget.chunks(counts, OBSERVE_FACTOR, slack=None):
             for start in range(0, len(chunk), OBSERVE_CHUNK):
                 rows = chunk[start : start + OBSERVE_CHUNK]
-                self.policy.observe(collate(gather_observations(observations, rows), self.device))
+                states = gather_observations(observations, rows)
+                if spec.long_wait_hours > 0:
+                    # Demonstrations are stored in the view without the long wait (the teacher never takes it):
+                    # they get its column at zero here, as the imitation term scores them (amendment 61).
+                    states = [state if state.actions.shape[1] == width else imitation_view(state, spec) for state in states]
+                self.policy.observe(collate(states, self.device))
 
     def dagger_round(
         self, beta: float | None = None, observe: bool = False, episodes: int | Sequence[int] | None = None,
@@ -1498,10 +1558,13 @@ class GeneralistPPO:
         holdout_fraction: float = 0.1,
         progress: Callable[[dict], None] | None = None,
         observe: bool = True,
+        balance: str = "none",
     ) -> list[dict]:
         """Behaviour cloning on teacher candidate positions, with a holdout.
 
-        ``observe=False`` leaves the input normalizer alone (states it has seen).
+        ``observe=False`` leaves the input normalizer alone (states it has seen). ``balance="class"`` weighs
+        each state's cross-entropy by 1 / (classes present x its class's share), so every problem class
+        counts the same (suite_v13); the reported losses are the weighted ones.
         """
         if len(observations) != len(labels) or not observations:
             raise ValueError("demonstrations need one label per observation")
@@ -1511,8 +1574,15 @@ class GeneralistPPO:
         order = generator.permutation(len(observations))
         cut = int(len(order) * (1.0 - holdout_fraction)) if len(order) > 10 else len(order)
         train, holdout = order[:cut], order[cut:]
-        optimizer = torch.optim.Adam(self.policy.parameters(), lr=learning_rate)
+        optimizer = torch.optim.Adam(self._parameters, lr=learning_rate)
         history = []
+        weights = None
+        if balance == "class":
+            from algo.generalist_imitation import class_weights, observations_classes
+
+            weights = class_weights(observations_classes(observations))
+        elif balance != "none":
+            raise ValueError(f"unknown balance {balance!r}")
 
         def score(rows, train_step: bool) -> tuple[float, float]:
             """Mean cross-entropy and accuracy of one minibatch; with ``train_step`` its gradient lands in ``.grad``."""
@@ -1520,6 +1590,7 @@ class GeneralistPPO:
             sums = self._labelled_sums(
                 gather_observations(observations, rows), [int(labels[row]) for row in rows],
                 1.0 / size if train_step else None,
+                None if weights is None else weights[np.asarray(rows, dtype=np.int64)],
             )
             return sums["loss"] / size, sums["correct"] / size
 
@@ -1530,7 +1601,7 @@ class GeneralistPPO:
             for start in range(0, len(train), batch_size):
                 optimizer.zero_grad()
                 loss, _ = score(train[start : start + batch_size], True)
-                nn.utils.clip_grad_norm_(self.policy.parameters(), self.config.max_grad_norm)
+                nn.utils.clip_grad_norm_(self._parameters, self.config.max_grad_norm)
                 optimizer.step()
                 totals.append(loss)
             record = {"epoch": epoch, "train_loss": float(np.mean(totals))}
@@ -1577,6 +1648,8 @@ class GeneralistPPO:
                 "python_rng": random.getstate(),
                 "cuda_rng": torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None,
                 "metadata": metadata or {},
+                **({"frozen": {"classes": list(self.frozen_classes), "digest": self.frozen_digest()}}
+                   if self.frozen_classes else {}),
                 **({"imitation": self._imitation_state()} if self.imitation is not None else {}),
             },
             path,
@@ -1639,6 +1712,10 @@ class GeneralistPPO:
         from algo.checkpoint_io import load_trusted_training
 
         state = load_trusted_training(path, map_location="cpu")
+        saved_frozen = list((state.get("frozen") or {}).get("classes") or [])
+        if saved_frozen != list(self.frozen_classes):
+            raise ValueError(f"checkpoint was trained with frozen classes {saved_frozen}, this run with "
+                             f"{list(self.frozen_classes)}: freeze the same way before resuming")
         self.reward_changed_on_resume = None
         self.long_wait_added_on_resume = False
         # A checkpoint written before a policy field existed holds that field's default.

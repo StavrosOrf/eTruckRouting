@@ -201,8 +201,18 @@ class ObservationSpec:
     # Above 0, the simulator also offers a wait of up to this many hours (WAIT_LONG, amendment 61) and the
     # action rows gain the column ``kind_wait_long``.
     long_wait_hours: float = 0.0
+    # Long-haul classes ("lh_plain", "lh_congested", "lh_hos", each optionally ":R1|R2|R3", the executor's charge
+    # rule) whose static problems decide at the customer level (suite_v13, ``algo.generalist_customer_level``):
+    # one step is one customer choice, a rule-based executor drives in between. The action rows of every problem
+    # then gain ``CUSTOMER_LEVEL_FEATURE_NAMES`` (zero on primitive rows), before the long-wait column.
+    customer_level: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "customer_level", tuple(str(entry) for entry in self.customer_level))
+        if self.customer_level:
+            from algo.generalist_customer_level import parse_customer_level
+
+            parse_customer_level(self.customer_level)
         if isinstance(self.charger_budget, bool) or not isinstance(self.charger_budget, int) or self.charger_budget < 1:
             raise ValueError("charger_budget must be a positive integer")
         if not math.isfinite(float(self.long_wait_hours)) or float(self.long_wait_hours) < 0.0:
@@ -223,6 +233,10 @@ def feature_dims(spec: ObservationSpec | None = None) -> dict[str, int]:
     if spec is not None and spec.charge_plan:
         for key, names in CHARGE_PLAN_FEATURE_NAMES.items():
             dims[key] += len(names)
+    if spec is not None and spec.customer_level:
+        from algo.generalist_customer_level import CUSTOMER_LEVEL_FEATURE_NAMES
+
+        dims["action"] += len(CUSTOMER_LEVEL_FEATURE_NAMES)
     if spec is not None and spec.long_wait_hours > 0:
         dims["action"] += len(LONG_WAIT_FEATURE_NAMES)
     return dims
@@ -284,17 +298,68 @@ class GeneralistEnv(EventDrivenTruckEnv):
         self._episodes = 0
         self._plan_provider = None
         self._plan_withheld = None
+        self.customer_driver = None  # set below when this problem decides at the customer level (suite_v13)
+        self._suppress_observation = False
         kwargs.setdefault("verbose", False)
         kwargs.setdefault("enable_plotting", False)
         super().__init__(config, **kwargs)
+        if self.observation_spec.customer_level and not getattr(self, "dynamic_requests", False):
+            from algo.generalist_customer_level import CustomerLevelDriver, parse_customer_level
+            from algo.generalist_policy import config_class
+
+            rule = parse_customer_level(self.observation_spec.customer_level).get(config_class(self.config))
+            if rule is not None:
+                self.customer_driver = CustomerLevelDriver(rule)
+
+    @property
+    def customer_reservations(self) -> dict[int, int] | None:
+        """Each truck's reserved next customer node (``-1``: sent home) on a customer-level problem, else None."""
+        return None if self.customer_driver is None else self.customer_driver.reservations
 
     def reset(self, seed: int | None = None, options: dict | None = None):
         self._episodes += 1
         self._plan_provider = None
         self._plan_withheld = None
-        return super().reset(seed=seed, options=options)
+        if self.customer_driver is None:
+            return super().reset(seed=seed, options=options)
+        self._suppress_observation = True
+        try:
+            _, info = super().reset(seed=seed, options=options)
+        finally:
+            self._suppress_observation = False
+        self.customer_driver.reset(self)
+        return self._get_observation(), info
 
-    def _get_observation(self) -> GraphObservation:
+    def step(self, action):
+        """One simulator step, or on a customer-level problem one customer choice and the executor's steps after it.
+
+        The customer-level step reserves ``action``'s customer (or the depot) for the active truck, then lets the
+        executor play primitive steps, summing their rewards, until the episode ends or the truck that is active
+        next needs a new customer.
+        """
+        if self.customer_driver is None:
+            return super().step(action)
+        from algo.generalist_customer_level import MAX_PRIMITIVE_STEPS
+
+        driver = self.customer_driver
+        driver.assign(self, int(action))
+        total, terminated, truncated, info = 0.0, False, False, {}
+        self._suppress_observation = True
+        try:
+            for _ in range(MAX_PRIMITIVE_STEPS):
+                _, reward, terminated, truncated, info = super().step(driver.primitive(self))
+                total += float(reward)
+                if terminated or truncated or driver.needs_decision(self):
+                    break
+            else:
+                raise RuntimeError(f"{self.problem_name}: one customer decision ran {MAX_PRIMITIVE_STEPS} primitive steps")
+        finally:
+            self._suppress_observation = False
+        return self._get_observation(), total, terminated, truncated, info
+
+    def _get_observation(self) -> GraphObservation | None:
+        if self._suppress_observation:
+            return None
         return build_observation(self, self.observation_spec)
 
     def plan_routes(self) -> dict[int, list[int]] | None:
@@ -387,6 +452,13 @@ def build_observation(env, spec: ObservationSpec, features=None) -> GraphObserva
         keep = customer_rows[:, _C["status_code"]].astype(int) != _TASK_STATUSES.index(TaskStatus.SERVED)
     tasks = customer_rows[keep]
     task_nodes = np.asarray([_next_stop(row) for row in tasks], dtype=np.int64)
+    driver = getattr(env, "customer_driver", None)
+    if driver is not None and len(tasks):
+        # A customer-level reservation reads as a claim: the simulator claims only on the final hop.
+        reserved = {int(node): int(truck_id) for truck_id, node in driver.reservations.items() if node >= 0}
+        for position, node in enumerate(task_nodes.tolist()):
+            if node in reserved and int(tasks[position, _C["claimed_by"]]) < 0:
+                tasks[position, _C["claimed_by"]] = reserved[node]
     task_owners = tasks[:, _C["claimed_by"]].astype(np.int64) if len(tasks) else np.zeros(0, np.int64)
     slot_of_row = _task_slots(env, tasks, dynamic)
 
@@ -480,8 +552,14 @@ def build_observation(env, spec: ObservationSpec, features=None) -> GraphObserva
     # Selectable actions: the hard mask, minus charger destinations outside the subgraph.
     positions, task_links, charger_links, action_features, candidate_kinds = [], [], [], [], []
     row_of_slot = {slot: position for position, slot in enumerate(slot_of_row)}
+    # Customer level: the candidates are the driver's (open customers the truck can carry and reach, then the
+    # depot), whatever the primitive mask says; the simulator's own action rows give their base features.
+    chosen_actions = set(driver.candidates(env)) if driver is not None else None
     for action, row in enumerate(action_rows):
-        if not feasible[action]:
+        if chosen_actions is not None:
+            if action not in chosen_actions:
+                continue
+        elif not feasible[action]:
             continue
         kind = _KINDS[kinds[action]]
         target = int(row[_A["target_node"]])
@@ -527,6 +605,13 @@ def build_observation(env, spec: ObservationSpec, features=None) -> GraphObserva
             charge = _charge_plan_blocks(moves, positions, candidate_kinds)
             actions = np.concatenate([actions, charge["action"]], axis=1)
             context = np.concatenate([context, charge["context"]])
+    if spec.customer_level:
+        from algo.generalist_customer_level import CUSTOMER_LEVEL_FEATURE_NAMES
+
+        columns = np.zeros((len(positions), len(CUSTOMER_LEVEL_FEATURE_NAMES)), dtype=np.float32)
+        if driver is not None and positions:
+            columns = driver.features(env, positions, horizon, battery)
+        actions = np.concatenate([actions, columns], axis=1)
     if spec.long_wait_hours > 0:
         flag = np.asarray([[float(kind is ActionKind.WAIT_LONG)] for kind in candidate_kinds], dtype=np.float32)
         actions = np.concatenate([actions, flag.reshape(-1, 1)], axis=1)

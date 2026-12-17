@@ -78,6 +78,23 @@ def longhaul_cached(problem, env):
     return LonghaulPlanPolicy(static_settings(), plan_cache=plan_cache(_name(problem)))
 
 
+def longhaul_customer(problem, env):
+    """The teacher of customer-level long-haul decisions (suite_v13): the cached full-budget plan's next customer.
+
+    ``algo.generalist_customer_level.LonghaulCustomerTeacher`` reads the seed's time-0 plan from the plan cache
+    (as :func:`longhaul_cached`), reconciles it with the state and re-plans on deviations, and answers with the
+    active truck's next planned customer (customers reserved by other trucks excluded), or the depot.
+    """
+    from algo.generalist_customer_level import LonghaulCustomerTeacher
+    from algo.generalist_plans import plan_cache, static_settings
+
+    if is_dynamic(env):
+        raise ValueError(f"{_name(problem)}: longhaul_customer needs a static problem")
+    if getattr(env, "customer_driver", None) is None:
+        raise ValueError(f"{_name(problem)}: longhaul_customer labels customer-level decisions only")
+    return LonghaulCustomerTeacher(static_settings(), plan_cache=plan_cache(_name(problem)))
+
+
 def rolling_request(problem, env, *, clairvoyant: bool = False):
     """A fresh rolling-horizon request planner for a dynamic problem."""
     from EVRoutingEnv.baselines.heuristics.rolling_request_planner import RollingHorizonRequestPolicy

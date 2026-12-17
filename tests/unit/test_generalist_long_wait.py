@@ -125,6 +125,8 @@ def test_a_view_without_the_long_wait_keeps_its_store_fingerprint(tmp_path) -> N
     legacy.update(hashlib.sha256(config.read_bytes()).hexdigest().encode())
     view = asdict(PLAIN)
     del view["long_wait_hours"]
+    del view["customer_level"]  # the view of the stores written before either field existed (suite_v13 too)
+    assert set(view) == {"charger_budget", "fleet_assignment", "plan_conditioned", "charge_plan"}
     legacy.update(json.dumps(view, sort_keys=True).encode())
     legacy.update(json.dumps([0, 1, [3, 4, 5]]).encode())
     assert store_fingerprint(problems, PLAIN, episodes) == legacy.hexdigest()

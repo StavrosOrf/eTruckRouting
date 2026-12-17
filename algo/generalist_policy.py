@@ -47,14 +47,72 @@ from algo.generalist_observation import (
 )
 
 
-CRITIC_HEADS = ("shared", "family")
+CRITIC_HEADS = ("shared", "family", "class")
+ACTOR_HEADS = ("shared", "class")
 CRITIC_FAMILIES = ("longhaul", "same_day", "drayage")
 _FAMILY_COLUMNS = [CONTEXT_FEATURE_NAMES.index(name) for name in ("mode_static", "mode_same_day", "mode_drayage")]
+# The five problem classes of the benchmark (suite_v13), in the order of ``problem_class``'s indices. The names
+# are those of ``algo.generalist_ppo.problem_category``, which reads a problem's name for reports; this module
+# reads the published parameters of the context row, so a held-out problem routes itself.
+PROBLEM_CLASSES = ("lh_plain", "lh_congested", "lh_hos", "sameday", "drayage")
+# A family critic's head seeds these class critics when a class-head policy adopts it.
+_FAMILY_OF_CLASS = {"lh_plain": "longhaul", "lh_congested": "longhaul", "lh_hos": "longhaul",
+                    "sameday": "same_day", "drayage": "drayage"}
+_HOS_COLUMN = CONTEXT_FEATURE_NAMES.index("hos_enabled")
+_PUBLIC_COLUMN = CONTEXT_FEATURE_NAMES.index("public_charging")
 
 
 def critic_family(context: torch.Tensor) -> torch.Tensor:
     """Each row's critic family from its mode flags: 0 long-haul (static), 1 same-day, 2 drayage."""
     return context[:, _FAMILY_COLUMNS].argmax(dim=-1)
+
+
+def problem_class(context: torch.Tensor) -> torch.Tensor:
+    """Each row's problem class (an index into :data:`PROBLEM_CLASSES`) from the raw context row.
+
+    Precedence: drayage, same-day, then a static problem with hours of service, a static problem with public
+    charging (congested stations), and otherwise plain long haul. Only published parameters are read: the mode
+    flags, ``hos_enabled`` and ``public_charging``. A row without exactly one mode flag is refused.
+    """
+    modes = context[:, _FAMILY_COLUMNS]
+    if not bool((modes.sum(dim=-1) == 1).all().item()):
+        raise ValueError("a context row does not carry exactly one mode flag; its problem class is undefined")
+    static, same_day, drayage = (modes[:, index] > 0.5 for index in range(3))
+    hos = context[:, _HOS_COLUMN] > 0.5
+    public = context[:, _PUBLIC_COLUMN] > 0.5
+    out = torch.zeros(context.shape[0], dtype=torch.long, device=context.device)
+    out = torch.where(static & public, torch.ones_like(out), out)
+    out = torch.where(static & hos, torch.full_like(out, 2), out)
+    out = torch.where(same_day, torch.full_like(out, 3), out)
+    return torch.where(drayage, torch.full_like(out, 4), out)
+
+
+def observation_classes(contexts) -> "np.ndarray":
+    """:func:`problem_class` of raw context rows (a sequence of 1-D arrays, or one 2-D array), as int64 numbers."""
+    import numpy as np
+
+    rows = np.asarray(contexts, dtype=np.float32).reshape(-1, len(CONTEXT_FEATURE_NAMES))
+    return problem_class(torch.from_numpy(rows)).numpy().astype(np.int64)
+
+
+def config_class(config: dict) -> str:
+    """The class :func:`problem_class` gives a problem's states, read from its configuration.
+
+    Mirrors the published columns of ``algo.generalist_observation._context_row``: the request mode (static
+    without a ``requests`` block), ``hours_of_service.enabled`` and ``public_charging.enabled``.
+    """
+    mode = (config.get("requests") or {}).get("mode") if "requests" in config else "static"
+    if mode == "drayage":
+        return "drayage"
+    if mode == "same_day":
+        return "sameday"
+    if mode != "static":
+        raise ValueError(f"request mode {mode!r} has no problem class")
+    if bool((config.get("hours_of_service") or {}).get("enabled")):
+        return "lh_hos"
+    if bool((config.get("public_charging") or {}).get("enabled")):
+        return "lh_congested"
+    return "lh_plain"
 
 
 def _critic(hidden: int) -> nn.Sequential:
@@ -77,6 +135,10 @@ class GeneralistPolicyConfig:
     # family (long-haul, same-day, drayage), chosen from the observation's mode
     # flags, so an unseen problem routes itself. The actor is shared either way.
     critic_heads: str = "shared"
+    # "shared": one action head for every problem; "class": one per problem class (``PROBLEM_CLASSES``), each
+    # state scored by its own class's head only, routed by :func:`problem_class` (suite_v13). "class" critics
+    # are routed the same way.
+    actor_heads: str = "shared"
     # A learned margin for the planner's own action: the score of the candidate the observation marks
     # (``GraphObservation.plan_position``) is raised by ``margin(state)`` nats, a small head that starts
     # at ``plan_margin_init`` everywhere. The policy then follows the planner unless its other scores
@@ -86,10 +148,17 @@ class GeneralistPolicyConfig:
     feature_schema_version: str = GENERALIST_SCHEMA_VERSION
     # Above 0, the view and the simulator offer a wait of up to this many hours (amendment 61).
     long_wait_hours: float = 0.0
+    # Long-haul classes deciding at the customer level (``ObservationSpec.customer_level``, suite_v13).
+    customer_level: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "customer_level", tuple(str(entry) for entry in self.customer_level))
         if self.critic_heads not in CRITIC_HEADS:
             raise ValueError(f"critic_heads must be one of {CRITIC_HEADS}, got {self.critic_heads!r}")
+        if self.actor_heads not in ACTOR_HEADS:
+            raise ValueError(f"actor_heads must be one of {ACTOR_HEADS}, got {self.actor_heads!r}")
+        if self.actor_heads == "class" and self.plan_default:
+            raise ValueError("class actor heads do not support the plan margin (plan_default)")
         if self.plan_default and not self.plan_conditioned:
             raise ValueError("plan_default needs plan_conditioned")
         if not math.isfinite(self.plan_margin_init):
@@ -99,7 +168,7 @@ class GeneralistPolicyConfig:
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         ObservationSpec(self.charger_budget, self.fleet_assignment, self.plan_conditioned, self.charge_plan,
-                        self.long_wait_hours)
+                        self.long_wait_hours, self.customer_level)
         if self.feature_schema_version != GENERALIST_SCHEMA_VERSION:
             raise ValueError(
                 f"checkpoint feature schema {self.feature_schema_version!r} is incompatible "
@@ -109,7 +178,7 @@ class GeneralistPolicyConfig:
     @property
     def observation_spec(self) -> ObservationSpec:
         return ObservationSpec(self.charger_budget, self.fleet_assignment, self.plan_conditioned, self.charge_plan,
-                               self.long_wait_hours)
+                               self.long_wait_hours, self.customer_level)
 
     def save(self, path: str | Path) -> None:
         from algo.checkpoint_io import write_text_atomic
@@ -128,6 +197,9 @@ class GeneralistGraphEncoder(nn.Module):
         super().__init__()
         dims = dict(dims or feature_dims())
         self.normalizer = RunningStandardizer(dims)
+        # Action columns whose statistics stay at mean 0, variance 1 (a class-head policy's long-wait flag: its
+        # standardized value is then the flag itself, so a zero weight leaves every other candidate unchanged).
+        self.fixed_action_columns: list[int] = []
         self.context_encoder = _mlp(dims["context"], hidden_dim, hidden_dim)
         self.input_projections = nn.ModuleDict(
             {node_type: nn.Linear(dims[node_type], hidden_dim) for node_type in NODE_TYPES}
@@ -157,6 +229,10 @@ class GeneralistGraphEncoder(nn.Module):
         for node_type in NODE_TYPES:
             self.normalizer._update(node_type, batch.nodes[node_type][batch.node_masks[node_type]])
         self.normalizer._update("action", batch.actions[batch.action_mask])
+        if self.fixed_action_columns:
+            columns = torch.as_tensor(self.fixed_action_columns, device=self.normalizer.action_mean.device)
+            self.normalizer.action_mean[columns] = 0.0
+            self.normalizer.action_var[columns] = 1.0
         self.normalizer._update("context", batch.context)
         self.normalizer._update(
             "edge",
@@ -207,19 +283,34 @@ class GeneralistActorCritic(nn.Module):
     def __init__(self, config: GeneralistPolicyConfig):
         super().__init__()
         self.config = config
+        # Set by ``GeneralistPPO.freeze``: the encoder then runs without autograd (its weights never change).
+        self.encoder_frozen = False
         hidden = config.hidden_dim
         dims = feature_dims(config.observation_spec)
         self.encoder = GeneralistGraphEncoder(
             hidden, config.encoder_layers, config.nonlinear_edge_messages, dims
         )
-        self.action_head = CompleteGraphGCNActionHead(
-            hidden,
-            hidden,
-            dims["action"] + 2 * hidden,
-            num_layers=config.action_head_layers,
-        )
+        def head() -> CompleteGraphGCNActionHead:
+            return CompleteGraphGCNActionHead(hidden, hidden, dims["action"] + 2 * hidden,
+                                              num_layers=config.action_head_layers)
+
+        if config.actor_heads == "class":
+            self.action_heads = nn.ModuleDict({name: head() for name in PROBLEM_CLASSES})
+            if config.long_wait_hours > 0:
+                # The long wait is offered from the first update (suite_v13), not widened in at a fork: its flag
+                # column starts at zero weight (a long wait scores as the wait it flags, as after the widening of
+                # amendment 61) and keeps fixed statistics; behaviour cloning never labels it (``imitation_view``).
+                column = dims["action"] - 1
+                self.encoder.fixed_action_columns = [column]
+                with torch.no_grad():
+                    for module in self.action_heads.values():
+                        module.action_proj.weight[:, column] = 0.0
+        else:
+            self.action_head = head()
         if config.critic_heads == "family":
             self.value_heads = nn.ModuleDict({family: _critic(hidden) for family in CRITIC_FAMILIES})
+        elif config.critic_heads == "class":
+            self.value_heads = nn.ModuleDict({name: _critic(hidden) for name in PROBLEM_CLASSES})
         else:
             self.value_head = _critic(hidden)
         if config.plan_default:
@@ -232,22 +323,62 @@ class GeneralistActorCritic(nn.Module):
             nn.init.constant_(self.margin_head[-1].bias, float(config.plan_margin_init))
 
     def _values(self, pooled: torch.Tensor, batch: GraphBatch) -> torch.Tensor:
-        if self.config.critic_heads != "family":
+        if self.config.critic_heads == "shared":
             return self.value_head(pooled).squeeze(-1)
-        stacked = torch.stack([self.value_heads[family](pooled).squeeze(-1) for family in CRITIC_FAMILIES], dim=1)
-        return stacked.gather(1, critic_family(batch.context).view(-1, 1)).squeeze(1)
+        if self.config.critic_heads == "class":
+            names, route = PROBLEM_CLASSES, problem_class(batch.context)
+        else:
+            names, route = CRITIC_FAMILIES, critic_family(batch.context)
+        stacked = torch.stack([self.value_heads[name](pooled).squeeze(-1) for name in names], dim=1)
+        return stacked.gather(1, route.view(-1, 1)).squeeze(1)
+
+    def _score(self, pooled: torch.Tensor, flat: torch.Tensor, ptr: torch.Tensor, batch: GraphBatch) -> torch.Tensor:
+        """The flat candidate logits: one shared head, or each state's own class head on its rows only."""
+        if self.config.actor_heads == "shared":
+            return self.action_head(pooled, flat, ptr).logits
+        counts = ptr[1:] - ptr[:-1]
+        route = problem_class(batch.context)
+        owner = torch.repeat_interleave(route, counts)
+        logits = flat.new_empty(flat.shape[0])
+        for index, name in enumerate(PROBLEM_CLASSES):
+            states = torch.nonzero(route == index).view(-1)
+            if not states.numel():
+                continue
+            if states.numel() == route.numel():
+                return self.action_heads[name](pooled, flat, ptr).logits
+            select = owner == index
+            sub = torch.zeros(states.numel() + 1, dtype=ptr.dtype, device=ptr.device)
+            torch.cumsum(counts[states], dim=0, out=sub[1:])
+            logits[select] = self.action_heads[name](pooled[states], flat[select], sub).logits
+        return logits
 
     def adopt(self, state: dict) -> None:
-        """Load a checkpoint; a shared critic seeds every family head of a family-critic policy.
+        """Load a checkpoint into this policy, widening its heads where this policy has more.
 
-        A checkpoint without a plan margin leaves this policy's margin head at its start.
+        A shared critic seeds every family or class critic; a family critic seeds the class critics of its
+        family (long-haul -> the three long-haul classes); a shared action head seeds every class head. A
+        checkpoint without a plan margin leaves this policy's margin head at its start. Nothing narrows: a
+        class or family checkpoint does not load into a shared policy.
         """
-        if self.config.critic_heads == "family" and any(key.startswith("value_head.") for key in state):
-            state = dict(state)
-            for key in [key for key in state if key.startswith("value_head.")]:
+        state = dict(state)
+
+        def spread(old: str, new: list[str]) -> None:
+            for key in [key for key in state if key.startswith(old)]:
                 tensor = state.pop(key)
+                for prefix in new:
+                    state[key.replace(old, prefix, 1)] = tensor.clone()
+
+        if self.config.critic_heads == "family" and any(key.startswith("value_head.") for key in state):
+            spread("value_head.", [f"value_heads.{family}." for family in CRITIC_FAMILIES])
+        if self.config.critic_heads == "class":
+            if any(key.startswith("value_head.") for key in state):
+                spread("value_head.", [f"value_heads.{name}." for name in PROBLEM_CLASSES])
+            elif any(key.startswith("value_heads.longhaul.") for key in state):
                 for family in CRITIC_FAMILIES:
-                    state[key.replace("value_head.", f"value_heads.{family}.", 1)] = tensor.clone()
+                    spread(f"value_heads.{family}.",
+                           [f"value_heads.{name}." for name in PROBLEM_CLASSES if _FAMILY_OF_CLASS[name] == family])
+        if self.config.actor_heads == "class" and any(key.startswith("action_head.") for key in state):
+            spread("action_head.", [f"action_heads.{name}." for name in PROBLEM_CLASSES])
         result = self.load_state_dict(state, strict=False)
         stray = [key for key in result.missing_keys if not key.startswith("margin_head.")] + list(result.unexpected_keys)
         if stray:
@@ -273,23 +404,23 @@ class GeneralistActorCritic(nn.Module):
         counts = mask.sum(dim=1)
         if int(counts.min().item()) == 0:
             raise RuntimeError("a state has no selectable action; refusing to relax the hard mask")
-        pooled, nodes = self.encoder(batch)
-        targets = _gather_rows(nodes["task"], batch.action_task) + _gather_rows(
-            nodes["charger"], batch.action_charger
-        )
-        active = _gather_rows(nodes["truck"], batch.active_truck.unsqueeze(1))
-        rows = torch.cat(
-            (
-                self.encoder.standardized_actions(batch),
-                targets,
-                active.expand(-1, mask.shape[1], -1),
-            ),
-            dim=-1,
-        )
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.encoder_frozen):
+            pooled, nodes = self.encoder(batch)
+            targets = _gather_rows(nodes["task"], batch.action_task) + _gather_rows(
+                nodes["charger"], batch.action_charger
+            )
+            active = _gather_rows(nodes["truck"], batch.active_truck.unsqueeze(1))
+            rows = torch.cat(
+                (
+                    self.encoder.standardized_actions(batch),
+                    targets,
+                    active.expand(-1, mask.shape[1], -1),
+                ),
+                dim=-1,
+            )
         ptr = torch.zeros(mask.shape[0] + 1, dtype=torch.long, device=mask.device)
         torch.cumsum(counts, dim=0, out=ptr[1:])
-        head = self.action_head(pooled, rows[mask], ptr)
-        logits = scatter_logits(head.logits, head.ptr, mask)
+        logits = scatter_logits(self._score(pooled, rows[mask], ptr, batch), ptr, mask)
         if self.config.plan_default:
             margin, marked, held = self._plan_margin(batch, pooled, rows)
             logits = logits + torch.zeros_like(logits).scatter(1, held, (margin * marked).view(-1, 1))
@@ -315,7 +446,8 @@ class GeneralistActorCritic(nn.Module):
 
     def predict_values(self, batch: GraphBatch) -> torch.Tensor:
         """Value estimate that never touches the action head (terminal states)."""
-        pooled, _ = self.encoder(batch)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.encoder_frozen):
+            pooled, _ = self.encoder(batch)
         return self._values(pooled, batch)
 
     @torch.no_grad()

@@ -145,8 +145,31 @@ def build_argument_parser() -> argparse.ArgumentParser:
                         help="Gradient steps span this many minibatches (a big batch within GPU memory).")
     parser.add_argument("--save-validation-checkpoints", action="store_true",
                         help="Keep ckpt_<update>.pt at every validation, to select checkpoints afterwards.")
-    parser.add_argument("--critic-heads", choices=["shared", "family"], default="shared",
-                        help="One value head, or one per mechanism family (long-haul, same-day, drayage).")
+    parser.add_argument("--critic-heads", choices=["shared", "family", "class"], default="shared",
+                        help="One value head, one per mechanism family (long-haul, same-day, drayage), or one per "
+                             "problem class (plain, congested, hours-of-service long haul, same-day, drayage).")
+    parser.add_argument("--freeze-encoder", action="store_true",
+                        help="Train only the action and value heads of --train-classes; the encoder, its input "
+                             "statistics and every other head stay bit-identical (checked at every checkpoint).")
+    parser.add_argument("--train-classes", nargs="*", default=None,
+                        help="With --freeze-encoder: the problem classes whose heads train (lh_plain, lh_congested, "
+                             "lh_hos, sameday, drayage); every trained problem must belong to one of them.")
+    parser.add_argument("--bc-balance", choices=["none", "class"], default="none",
+                        help="'class': behaviour cloning weighs, and imitation minibatches draw, every problem class "
+                             "equally (suite_v13); 'none': uniformly over the labelled decisions.")
+    parser.add_argument("--validation-problems", choices=["all", "trained"], default="all",
+                        help="Validate every problem (held-out ones are reported) or the trained ones only.")
+    parser.add_argument("--imitation-archive-from", default=None,
+                        help="A training checkpoint (e.g. another run's training_update0.pt) whose archived DAgger "
+                             "episodes of this run's trained problems join the imitation set at the start.")
+    parser.add_argument("--customer-level", nargs="*", default=[],
+                        help="Long-haul classes (lh_plain, lh_congested, lh_hos; optionally CLASS:R1|R2|R3, the "
+                             "executor's charge rule) whose static problems decide at the customer level: one step "
+                             "is one customer choice, rules drive in between (suite_v13). Their demonstrations come "
+                             "from customer_demonstrations.json.")
+    parser.add_argument("--actor-heads", choices=["shared", "class"], default="shared",
+                        help="One action head, or one per problem class, each state scored by its own class's head "
+                             "(routed by the published parameters of its context row; suite_v13).")
     parser.add_argument("--plan-default", action="store_true",
                         help="Score the planner's own action with a learned margin (needs --plan-conditioned): "
                              "the policy follows the planner unless its other scores beat the margin.")
@@ -277,6 +300,7 @@ def build_imitation_config(arguments) -> ImitationConfig | None:
         dagger_beta_anneal_timesteps=arguments.dagger_beta_anneal_timesteps,
         dagger_max_states=arguments.dagger_max_states,
         dagger_deterministic=arguments.dagger_deterministic,
+        bc_balance=arguments.bc_balance,
     )
     retained = config.bc_coefficient > 0 or config.bc_coefficient_final > 0
     if retained and arguments.bc_episodes <= 0 and not config.dagger:
@@ -404,6 +428,35 @@ def configure_plans(arguments, problems) -> None:
           f"cached time-0 plans per problem {counts} (dynamic problems plan online)", flush=True)
 
 
+def problem_class_of(problem) -> str:
+    """The class a problem's states route to (``algo.generalist_policy.config_class`` of its configuration)."""
+    from algo.generalist_policy import config_class
+    from EVRoutingEnv.utils.utils import load_config
+
+    config = problem.config if isinstance(problem.config, dict) else load_config(str(problem.config))
+    return config_class(config)
+
+
+def customer_level_problems(problems, entries) -> list[str]:
+    """The names of the static problems whose class decides at the customer level."""
+    if not entries:
+        return []
+    from algo.generalist_customer_level import parse_customer_level
+
+    classes = parse_customer_level(entries)
+    return [problem.name for problem in problems if problem_class_of(problem) in classes]
+
+
+def check_problem_classes(problems) -> None:
+    """Refuse a problem whose published parameters route it to another class than its name says (suite_v13)."""
+    from algo.generalist_ppo import problem_category
+
+    wrong = {problem.name: problem_class_of(problem) for problem in problems
+             if problem_class_of(problem) != problem_category(problem.name)}
+    if wrong:
+        raise SystemExit(f"problems whose parameters route them to another class than their names: {wrong}")
+
+
 def main(argv: list[str] | None = None) -> None:
     arguments = build_argument_parser().parse_args(argv)
     torch.set_num_threads(arguments.torch_threads)
@@ -415,6 +468,19 @@ def main(argv: list[str] | None = None) -> None:
     if not trained or not set(trained) <= set(names) or len(set(names)) != len(names):
         raise SystemExit(f"--train-problems must name distinct problems among {names}")
     training_problems = [problem for problem in problems if problem.name in trained]
+    scored_problems = training_problems if arguments.validation_problems == "trained" else problems
+    scored_names = [problem.name for problem in scored_problems]
+    if arguments.actor_heads == "class" or arguments.critic_heads == "class":
+        check_problem_classes(problems)
+    if arguments.freeze_encoder:
+        if arguments.actor_heads != "class" or arguments.critic_heads != "class" or not arguments.train_classes:
+            raise SystemExit("--freeze-encoder needs --actor-heads class, --critic-heads class and --train-classes")
+        outside = {problem.name: problem_class_of(problem) for problem in training_problems
+                   if problem_class_of(problem) not in arguments.train_classes}
+        if outside:
+            raise SystemExit(f"trained problems outside --train-classes {arguments.train_classes}: {outside}")
+    elif arguments.train_classes:
+        raise SystemExit("--train-classes needs --freeze-encoder")
     run_name = arguments.run_name or f"generalist_{int(time.time())}"
     destination = Path(arguments.output) / run_name
     destination.mkdir(parents=True, exist_ok=True)
@@ -470,6 +536,8 @@ def main(argv: list[str] | None = None) -> None:
         plan_conditioned=arguments.plan_conditioned,
         charge_plan=arguments.charge_plan,
         critic_heads=arguments.critic_heads,
+        actor_heads=arguments.actor_heads,
+        customer_level=tuple(arguments.customer_level),
         plan_default=arguments.plan_default,
         plan_margin_init=arguments.plan_margin_init if arguments.plan_default else 4.0,
         long_wait_hours=arguments.long_wait_hours,
@@ -511,6 +579,7 @@ def main(argv: list[str] | None = None) -> None:
             training_problems, [train_seeds] * len(training_problems), arguments.bc_episodes,
             demonstrations=arguments.demonstrations, references=references,
             max_decisions=arguments.bc_max_decisions_per_problem,
+            customer_problems=customer_level_problems(training_problems, arguments.customer_level),
         )
         replay_started = time.perf_counter()
         # The teacher never waits long: its demonstrations are replayed in the view without the long wait
@@ -538,6 +607,17 @@ def main(argv: list[str] | None = None) -> None:
     elif arguments.build_demonstration_store_only:
         raise SystemExit("--build-demonstration-store-only needs --bc-episodes > 0 and --demonstration-store")
     dagger_replay = None
+    seeded_archive, seeded_replay = [], None
+    if arguments.imitation_archive_from and not arguments.resume:
+        if imitation is None:
+            raise SystemExit("--imitation-archive-from needs the imitation term (--bc-coefficient)")
+        seeded_archive = trainable_archive(peek_imitation_state(arguments.imitation_archive_from), training_problems)
+        if seeded_archive:
+            seeded_replay = replay_dagger_archive(
+                training_problems, policy_config.observation_spec, seeded_archive, workers=arguments.rollout_workers,
+            )
+        print(f"seeded {sum(len(labels) for _, labels in seeded_replay or [])} DAgger states from "
+              f"{len(seeded_archive)} episodes of {arguments.imitation_archive_from}", flush=True)
     if arguments.resume and imitation is not None:
         archive = trainable_archive(peek_imitation_state(arguments.resume), training_problems)
         if archive:
@@ -557,7 +637,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"planner baseline: {len(train_seeds)} train seeds per problem from {arguments.planner_baseline}; "
               f"mean planner score {sum(sum(s.values()) / len(s) for s in baseline.values()) / len(baseline):.3f}", flush=True)
     validation_envs = evaluation_envs(
-        problems, [validation_seeds] * len(problems), policy_config.observation_spec, reward, reward_references,
+        scored_problems, [validation_seeds] * len(scored_problems), policy_config.observation_spec, reward,
+        reward_references,
         workers=arguments.rollout_workers, costs=slot_costs,
     )
     trainer = GeneralistPPO(
@@ -575,12 +656,20 @@ def main(argv: list[str] | None = None) -> None:
         baseline=baseline,
     )
     print(f"workers forked [{memory_report()}]", flush=True)
+    if arguments.freeze_encoder:
+        trainer.freeze(arguments.train_classes)
+        print(f"frozen: everything but the heads of {list(trainer.frozen_classes)} "
+              f"({sum(p.numel() for p in trainer._parameters)} trainable weights)", flush=True)
+    if seeded_archive:
+        trainer.imitation_data.restore(seeded_archive, seeded_replay)
     if arguments.init_from and not arguments.resume:
         source = GeneralistActorCritic.load(arguments.init_from, prefix=arguments.init_prefix)
         theirs, ours = asdict(source.config), asdict(policy_config)
-        # The critic layout may change at a warm start (a shared critic seeds the family heads) and a
-        # plan margin may be added (its head starts at --plan-margin-init); nothing else may.
-        if {key for key in ours if theirs[key] != ours[key]} - {"critic_heads", "plan_default", "plan_margin_init"}:
+        # The critic and actor layouts may widen at a warm start (a shared critic seeds the family or class
+        # heads, a shared action head every class head) and a plan margin may be added (its head starts at
+        # --plan-margin-init); nothing else may. ``adopt`` refuses a narrowing.
+        widen = {"critic_heads", "actor_heads", "plan_default", "plan_margin_init"}
+        if {key for key in ours if theirs.get(key) != ours[key]} - widen:
             raise SystemExit(f"{arguments.init_from} has a different policy configuration")
         trainer.policy.adopt(source.state_dict())
         print(f"initialised weights from {arguments.init_from} ({arguments.init_prefix})", flush=True)
@@ -621,6 +710,11 @@ def main(argv: list[str] | None = None) -> None:
                       flush=True)
             (destination / "run_config.json").write_text(json.dumps(run_record, indent=2, default=str))
         print(f"resumed {trainer.total_steps} transitions", flush=True)
+    frozen_digest = trainer.frozen_digest()
+    if frozen_digest is not None:
+        (destination / "frozen_digest.json").write_text(json.dumps(
+            {"classes": list(trainer.frozen_classes), "digest": frozen_digest}, indent=2))
+        print(f"frozen digest {frozen_digest[:16]}", flush=True)
     started = time.perf_counter()
     stop_requested = False
     # Rollout and update throughput only: the window restarts after each
@@ -635,6 +729,8 @@ def main(argv: list[str] | None = None) -> None:
         signal.signal(sig, request_stop)
 
     def checkpoint() -> None:
+        if frozen_digest is not None and trainer.frozen_digest() != frozen_digest:
+            raise RuntimeError("a frozen weight or input statistic changed during training")
         trainer.save_training(
             destination / "training.pt",
             {"best_score": best_score, "validation_history": validation_history},
@@ -648,10 +744,10 @@ def main(argv: list[str] | None = None) -> None:
         nonlocal best_score
         began = time.perf_counter()
         rows = evaluate_policy_suite(
-            trainer.policy, problems, [validation_seeds] * len(problems), reward_references, reward,
+            trainer.policy, scored_problems, [validation_seeds] * len(scored_problems), reward_references, reward,
             device=trainer.device, envs=validation_envs, budget=trainer.budget, together=arguments.step_together,
         )
-        summary = summarize_suite(rows, names)
+        summary = summarize_suite(rows, scored_names)
         # Held-out problems are reported but never select a checkpoint.
         summary["selection_score"] = sum(summary[name]["score"] for name in trained) / len(trained)
         summary.update(update=update, timesteps=trainer.total_steps, elapsed_seconds=time.perf_counter() - started,
@@ -674,7 +770,7 @@ def main(argv: list[str] | None = None) -> None:
             f"selection={summary['selection_score']:.3f} "
             + " ".join(
                 f"{name}={summary[name]['score']:.2f}/{summary[name]['served_fraction']:.2f}"
-                for name in names
+                for name in scored_names
             )
             + f" [{summary['validation_seconds']:.0f}s; {memory_report()}]",
             flush=True,
@@ -738,7 +834,7 @@ def main(argv: list[str] | None = None) -> None:
                 history = trainer.pretrain(
                     observations, labels, epochs=arguments.pretrain_epochs,
                     learning_rate=arguments.pretrain_learning_rate, progress=print_epoch,
-                    observe=arguments.pretrain_epochs > 0,
+                    observe=arguments.pretrain_epochs > 0, balance=arguments.bc_balance,
                 )
                 pretrain_record = {"coverage": coverage, "epochs": history}
                 print(f"behaviour cloning done [{memory_report()}]", flush=True)
@@ -760,7 +856,7 @@ def main(argv: list[str] | None = None) -> None:
                 round_record["epochs"] = trainer.pretrain(
                     observations, list(labels), epochs=arguments.dagger_pretrain_epochs,
                     learning_rate=arguments.dagger_pretrain_learning_rate or arguments.pretrain_learning_rate,
-                    progress=print_epoch, observe=False,
+                    progress=print_epoch, observe=False, balance=arguments.bc_balance,
                 )
                 pretrain_record["dagger_rounds"].append(round_record)
                 del observations, labels

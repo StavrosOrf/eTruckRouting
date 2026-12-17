@@ -44,7 +44,8 @@ HELDOUT_DIR = Path("EVRoutingEnv/config_files/generalist_heldout")
 HELDOUT_LARGE_DIR = Path("EVRoutingEnv/config_files/generalist_heldout_large")
 BROAD_DIR = Path("EVRoutingEnv/config_files/generalist_broad")
 # Resolution order of a problem name; the suite's five are also in the broad set, unchanged.
-CONFIG_DIRS = (CONFIG_DIR, HELDOUT_DIR, HELDOUT_LARGE_DIR, BROAD_DIR)
+STRESS_DIR = CONFIG_DIR.parent / "generalist_stress"  # suite_v13 stress variants (amendment 65)
+CONFIG_DIRS = (CONFIG_DIR, HELDOUT_DIR, HELDOUT_LARGE_DIR, BROAD_DIR, STRESS_DIR)
 OUT = Path(os.environ.get("BKS_OUT", ROOT / "results/generalist_graphppo/bks"))
 STEP_CAP = 4000
 SUMMARY_FIELDS = ("method", "success", "failed", "dynamic", "tasks", "served", "late", "lost", "unserved", "hours")

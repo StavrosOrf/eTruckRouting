@@ -426,7 +426,10 @@ def main() -> None:
 
         initialization_rng = (torch.get_rng_state(), torch.cuda.get_rng_state_all() if trainer.device.type == "cuda" else None)
         source = CanonicalActorCritic.load(arguments.init_from, prefix="best")
-        if source.config.shape.flat_size != policy_config.shape.flat_size:
+        if (
+            policy_config.state_encoder == "flat"
+            and source.config.shape.flat_size != policy_config.shape.flat_size
+        ):
             raise SystemExit(
                 f"{arguments.init_from} was trained on a different observation width"
             )

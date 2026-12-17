@@ -1,0 +1,3 @@
+{
+  "sens_soc5_s0": {"checkpoint": "results/trc/mode1_train/sens_soc5_s0", "prefix": "best", "deterministic": true}
+}

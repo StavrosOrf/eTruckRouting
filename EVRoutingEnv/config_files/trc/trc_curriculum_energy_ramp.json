@@ -1,0 +1,40 @@
+[
+  {
+    "name": "s1_abundant_energy",
+    "overrides": {
+      "truck": {"battery_capacity": 1200.0},
+      "environment": {"max_time": 240.0},
+      "traffic": {"enable_energy_uncertainty": false, "std_dev_factor": 0.0},
+      "delivery": {"enable_stochastic_unloading": false}
+    },
+    "advance_success": 0.70,
+    "min_updates": 10
+  },
+  {
+    "name": "s2_high_energy",
+    "overrides": {
+      "truck": {"battery_capacity": 800.0},
+      "environment": {"max_time": 180.0},
+      "traffic": {"enable_energy_uncertainty": false, "std_dev_factor": 0.05},
+      "delivery": {"enable_stochastic_unloading": true}
+    },
+    "advance_success": 0.70,
+    "min_updates": 10
+  },
+  {
+    "name": "s3_near_target",
+    "overrides": {
+      "truck": {"battery_capacity": 550.0},
+      "environment": {"max_time": 140.0},
+      "traffic": {"enable_energy_uncertainty": true, "energy_uncertainty_factor": 0.03, "std_dev_factor": 0.10}
+    },
+    "advance_success": 0.65,
+    "min_updates": 12
+  },
+  {
+    "name": "s4_target",
+    "overrides": {},
+    "advance_success": 1.01,
+    "min_updates": 20
+  }
+]

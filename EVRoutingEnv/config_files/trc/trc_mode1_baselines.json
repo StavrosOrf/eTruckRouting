@@ -1,0 +1,36 @@
+{
+  "heuristic": {
+    "baseline": "heuristic",
+    "parameters": {
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8
+    }
+  },
+  "mpc": {
+    "baseline": "mpc",
+    "parameters": {
+      "horizon": 4,
+      "branching": 4,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8
+    }
+  },
+  "alns": {
+    "baseline": "alns",
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 10.0,
+      "energy_safety_factor": 1.15,
+      "target_soc": 1.0
+    }
+  },
+  "cpsat": {
+    "baseline": "cpsat",
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 10.0,
+      "workers": 4,
+      "energy_safety_factor": 1.15
+    }
+  }
+}

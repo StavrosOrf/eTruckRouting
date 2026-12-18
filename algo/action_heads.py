@@ -140,11 +140,17 @@ class IndependentActionHead(_BaseActionHead):
 class _CompleteGraphConvolution(nn.Module):
     """One directed complete-graph message-passing layer without self edges."""
 
-    def __init__(self, hidden_dim: int, edge_feature_dim: int = 0):
+    def __init__(
+        self,
+        hidden_dim: int,
+        edge_feature_dim: int = 0,
+        attention_pool: bool = False,
+    ):
         super().__init__()
         self.self_linear = nn.Linear(hidden_dim, hidden_dim)
         self.neighbor_linear = nn.Linear(hidden_dim, hidden_dim, bias=False)
         self.norm = nn.LayerNorm(hidden_dim)
+        self.pool_gate = nn.Linear(hidden_dim, 1) if attention_pool else None
         self.edge_gate = None
         if edge_feature_dim:
             # Preserve the base-network initialization RNG, including the
@@ -171,11 +177,24 @@ class _CompleteGraphConvolution(nn.Module):
         segment = torch.repeat_interleave(
             torch.arange(counts.numel(), device=x.device), counts
         )
-        sums = x.new_zeros((counts.numel(), x.shape[-1]))
-        sums.index_add_(0, segment, x)
-        neighbors = (sums[segment] - x) / (counts[segment] - 1).clamp_min(1).unsqueeze(
-            -1
-        )
+        if self.pool_gate is not None:
+            gate = self.pool_gate(x).squeeze(-1).clamp(-10.0, 10.0)
+            exp_gate = torch.exp(gate)
+            exp_sums = x.new_zeros((counts.numel(),))
+            exp_sums.index_add_(0, segment, exp_gate)
+            weights = exp_gate / exp_sums[segment].clamp_min(1e-8)
+            weighted_x = weights.unsqueeze(-1) * x
+            w_sums = x.new_zeros((counts.numel(), x.shape[-1]))
+            w_sums.index_add_(0, segment, weighted_x)
+            denom = (1.0 - weights).clamp_min(1e-4).unsqueeze(-1)
+            neighbors = (w_sums[segment] - weighted_x) / denom
+            neighbors = neighbors * (counts[segment] > 1).unsqueeze(-1).to(x.dtype)
+        else:
+            sums = x.new_zeros((counts.numel(), x.shape[-1]))
+            sums.index_add_(0, segment, x)
+            neighbors = (sums[segment] - x) / (counts[segment] - 1).clamp_min(1).unsqueeze(
+                -1
+            )
         if self.edge_gate is not None:
             if edge_features is None:
                 raise ValueError("edge-gated action GCN requires routing edge features")
@@ -209,6 +228,7 @@ class CompleteGraphGCNActionHead(_BaseActionHead):
         *,
         num_layers: int = 2,
         edge_feature_dim: int = 0,
+        attention_pool: bool = False,
     ):
         super().__init__(encoder_dim, hidden_dim, action_feature_dim)
         if (
@@ -219,7 +239,10 @@ class CompleteGraphGCNActionHead(_BaseActionHead):
             raise ValueError("num_layers must be a positive integer")
         self.action_proj = nn.Linear(action_feature_dim, hidden_dim)
         self.layers = nn.ModuleList(
-            _CompleteGraphConvolution(hidden_dim, edge_feature_dim) for _ in range(num_layers)
+            _CompleteGraphConvolution(
+                hidden_dim, edge_feature_dim, attention_pool=attention_pool
+            )
+            for _ in range(num_layers)
         )
 
     def forward(
@@ -381,6 +404,7 @@ def build_action_head(
     attention_heads: int = 4,
     dropout: float = 0.0,
     edge_feature_dim: int = 0,
+    attention_pool: bool = False,
 ) -> _BaseActionHead:
     """Construct one of the three approved action-head ablations."""
     if not isinstance(head_type, str):
@@ -388,6 +412,8 @@ def build_action_head(
     normalized = head_type.strip().lower().replace("-", "_")
     if edge_feature_dim and normalized != "complete_gcn":
         raise ValueError("routing edge gates require the complete action GCN")
+    if attention_pool and normalized != "complete_gcn":
+        raise ValueError("attention_pool requires the complete action GCN")
     if normalized == "independent":
         return IndependentActionHead(encoder_dim, hidden_dim, action_feature_dim)
     if normalized == "complete_gcn":
@@ -397,6 +423,7 @@ def build_action_head(
             action_feature_dim,
             num_layers=num_layers,
             edge_feature_dim=edge_feature_dim,
+            attention_pool=attention_pool,
         )
     if normalized == "self_attention":
         return SelfAttentionActionHead(

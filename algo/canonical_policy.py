@@ -36,6 +36,11 @@ from algo.progress_features import (
     ProgressActionFeatures,
     station_progress_config,
 )
+from algo.graphppo_modules import (
+    GOAL_ACTION_FEATURE_DIM,
+    apply_graphppo_safety_mask,
+    compute_goal_aware_action_features,
+)
 from EVRoutingEnv.state.features import (
     ACTION_FEATURES,
     CHARGER_FEATURES,
@@ -81,6 +86,10 @@ class CanonicalPolicyConfig:
     progress_station_ids: tuple[int, ...] = ()
     progress_station_hops: tuple[tuple[float, ...], ...] = ()
     progress_energy_multiplier: float = 1.0
+    scale_invariant_gnn: bool = False
+    attention_action_pool: bool = False
+    goal_aware_action_features: bool = False
+    safety_mask: bool = False
     feature_schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -119,6 +128,14 @@ class CanonicalPolicyConfig:
         if self.action_entity_links and self.state_encoder != "hetero_graph":
             raise ValueError(
                 "action entity links require the heterogeneous graph encoder"
+            )
+        if self.scale_invariant_gnn and self.state_encoder != "hetero_graph":
+            raise ValueError(
+                "scale_invariant_gnn requires the heterogeneous graph encoder"
+            )
+        if self.attention_action_pool and self.action_head != "complete_gcn":
+            raise ValueError(
+                "attention_action_pool requires the complete_gcn action head"
             )
         if self.feature_schema_version != SCHEMA_VERSION:
             raise ValueError(
@@ -196,6 +213,7 @@ class CanonicalActorCritic(nn.Module):
             num_layers=config.encoder_layers,
             nonlinear_edge_messages=config.nonlinear_edge_messages,
             id_free_features=config.id_free_features,
+            scale_invariant_gnn=config.scale_invariant_gnn,
         )
         self.action_head = build_action_head(
             config.action_head,
@@ -203,11 +221,13 @@ class CanonicalActorCritic(nn.Module):
             config.hidden_dim,
             ACTION_FEATURE_DIM
             + (PROGRESS_FEATURE_DIM if config.progress_action_features else 0)
+            + (GOAL_ACTION_FEATURE_DIM if config.goal_aware_action_features else 0)
             + (2 * config.hidden_dim if config.action_entity_links else 0),
             num_layers=config.action_head_layers,
             attention_heads=config.action_attention_heads,
             dropout=config.action_head_dropout,
             edge_feature_dim=ACTION_PAIR_FEATURE_DIM if config.action_edge_gating else 0,
+            attention_pool=config.attention_action_pool,
         )
         self.progress_features = (
             ProgressActionFeatures(
@@ -268,6 +288,14 @@ class CanonicalActorCritic(nn.Module):
                 feasible = feasible & action_mask.to(
                     dtype=torch.bool, device=feasible.device
                 )
+        if self.config.safety_mask and not unmasked:
+            feasible = apply_graphppo_safety_mask(tensors, feasible)
+            counts = feasible.sum(dim=1)
+            action_rows = tensors.action[feasible]
+            ptr = torch.zeros(
+                feasible.shape[0] + 1, dtype=torch.long, device=feasible.device
+            )
+            torch.cumsum(counts, dim=0, out=ptr[1:])
         if self.config.normalize_action_features:
             action_rows = self.encoder.normalizer._standardize(
                 "action", tensors.action
@@ -277,6 +305,11 @@ class CanonicalActorCritic(nn.Module):
         if self.progress_features is not None:
             action_rows = torch.cat(
                 (action_rows, self.progress_features(tensors)[feasible]), dim=-1
+            )
+        if self.config.goal_aware_action_features:
+            action_rows = torch.cat(
+                (action_rows, compute_goal_aware_action_features(tensors, feasible)),
+                dim=-1,
             )
         if self.config.action_entity_links:
             embedding, nodes = self.encoder(tensors, return_nodes=True)

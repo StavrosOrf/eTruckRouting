@@ -61,6 +61,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--minibatch-size", type=int, default=256)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--entropy-coefficient", type=float, default=0.01)
+    parser.add_argument("--entropy-end-coefficient", type=float, default=None)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument(
         "--smdp-discount-mode",
@@ -82,6 +83,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--critic-encoder-stop-gradient", action="store_true")
     parser.add_argument("--id-free-features", action="store_true")
     parser.add_argument("--progress-action-features", action="store_true")
+    parser.add_argument("--scale-invariant-gnn", action="store_true")
+    parser.add_argument("--attention-action-pool", action="store_true")
+    parser.add_argument("--goal-aware-action-features", action="store_true")
+    parser.add_argument("--safety-mask", action="store_true")
     parser.add_argument("--completion-shield", action="store_true")
     parser.add_argument("--completion-capacity-lookahead", action="store_true")
     parser.add_argument("--completion-capacity-exact-lookahead", action="store_true")
@@ -349,6 +354,10 @@ def main() -> None:
         critic_encoder_stop_gradient=arguments.critic_encoder_stop_gradient,
         id_free_features=arguments.id_free_features,
         progress_action_features=arguments.progress_action_features,
+        scale_invariant_gnn=arguments.scale_invariant_gnn,
+        attention_action_pool=arguments.attention_action_pool,
+        goal_aware_action_features=arguments.goal_aware_action_features,
+        safety_mask=arguments.safety_mask,
     )
     probe.close()
 
@@ -360,6 +369,7 @@ def main() -> None:
         minibatch_size=arguments.minibatch_size,
         learning_rate=arguments.learning_rate,
         entropy_coefficient=arguments.entropy_coefficient,
+        entropy_end_coefficient=arguments.entropy_end_coefficient,
         gamma=arguments.gamma,
         smdp_discount_mode=arguments.smdp_discount_mode,
         discount_rate=arguments.discount_rate,

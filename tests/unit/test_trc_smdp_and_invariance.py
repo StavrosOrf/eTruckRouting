@@ -494,3 +494,328 @@ def test_runner_truncate_on_max_steps_opt_in(tmp_path):
     assert row["fleet_makespan"] is None
     assert row["termination_reason"] == "max_policy_steps_exceeded:2"
     assert row["policy_calls"] == 2
+
+
+@pytest.mark.parametrize(
+    "cfg_path,n_trucks,n_stops",
+    [
+        ("EVRoutingEnv/config_files/trc/trc_mode1_joint_6t18c.yaml", 2, 4),
+        ("EVRoutingEnv/config_files/trc/trc_mode2_corridor_seq.yaml", 2, 4),
+    ],
+)
+def test_v2_graphppo_invariance_mode1_and_mode2(cfg_path, n_trucks, n_stops):
+    cfg = copy.deepcopy(load_config(cfg_path))
+    cfg["environment"]["num_trucks"] = n_trucks
+    cfg["environment"]["num_stops"] = n_stops
+    cfg["charging"]["port_capacity_scale"] = 1.0
+    env = EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False)
+    try:
+        _obs, _ = env.reset(seed=17)
+        shape = env.canonical_shape
+        policy = CanonicalActorCritic(
+            CanonicalPolicyConfig.from_env(
+                env,
+                state_encoder="hetero_graph",
+                action_head="complete_gcn",
+                hidden_dim=16,
+                encoder_output_dim=16,
+                encoder_layers=2,
+                action_head_layers=2,
+                action_entity_links=True,
+                id_free_features=True,
+                scale_invariant_gnn=True,
+                attention_action_pool=True,
+                goal_aware_action_features=True,
+                safety_mask=True,
+            )
+        )
+        policy.eval()
+
+        obs_batch = []
+        policy_action_mask(env)
+        for seed in (17, 18):
+            o, _ = env.reset(seed=seed)
+            obs_batch.append(o)
+        policy.observe(torch.as_tensor(np.stack(obs_batch), dtype=torch.float32))
+
+        o0 = obs_batch[0]
+        slices = flat_observation_slices(shape)
+        limits = shape.node_limits
+        nodes = {
+            nt: o0[slices[f"{nt}_features"]].reshape(limits[nt], NODE_FEATURE_DIMS[nt]).copy()
+            for nt in NODE_TYPES
+        }
+        node_masks = {nt: (o0[slices[f"{nt}_mask"]] > 0.5).copy() for nt in NODE_TYPES}
+        action = o0[slices["action_features"]].reshape(shape.max_actions, ACTION_FEATURE_DIM).copy()
+        action_mask = (o0[slices["action_mask"]] > 0.5).copy()
+        pairwise = {
+            (s, t): o0[slices[f"pairwise_{s}_{t}"]].reshape(limits[s], limits[t], EDGE_FEATURE_DIM).copy()
+            for s, t in RELATION_TYPES
+        }
+        pairwise_mask = {
+            (s, t): (o0[slices[f"pairwise_mask_{s}_{t}"]] > 0.5).reshape(limits[s], limits[t]).copy()
+            for s, t in RELATION_TYPES
+        }
+        global_feat = o0[slices["global_features"]].copy()
+
+        rng = np.random.default_rng(456)
+        perms = {nt: rng.permutation(limits[nt]) for nt in NODE_TYPES}
+        inv_truck = np.argsort(perms["truck"])
+        act_perm = rng.permutation(shape.max_actions)
+
+        def remap_node_id(val: float) -> float:
+            return float(round(val) * 19 + 2000) if val >= 0.0 else float(val)
+
+        p_nodes = {nt: nodes[nt][perms[nt]].copy() for nt in NODE_TYPES}
+        p_node_masks = {nt: node_masks[nt][perms[nt]].copy() for nt in NODE_TYPES}
+        for r in range(limits["truck"]):
+            for col in ("current_node", "route_destination"):
+                cidx = TRUCK_FEATURES.index(col)
+                p_nodes["truck"][r, cidx] = remap_node_id(p_nodes["truck"][r, cidx])
+        for r in range(limits["customer"]):
+            p_nodes["customer"][r, CUSTOMER_FEATURES.index("task_id")] += 77.0
+            cidx = CUSTOMER_FEATURES.index("node_id")
+            p_nodes["customer"][r, cidx] = remap_node_id(p_nodes["customer"][r, cidx])
+            for col in ("claimed_by", "preassigned_to"):
+                idx = CUSTOMER_FEATURES.index(col)
+                old = p_nodes["customer"][r, idx]
+                if old >= 0.0:
+                    p_nodes["customer"][r, idx] = float(inv_truck[round(old)])
+        for r in range(limits["charger"]):
+            cidx = CHARGER_FEATURES.index("node_id")
+            p_nodes["charger"][r, cidx] = remap_node_id(p_nodes["charger"][r, cidx])
+
+        p_action = action[act_perm].copy()
+        p_action_mask = action_mask[act_perm].copy()
+        t_col = ACTION_FEATURES.index("target_node")
+        for r in range(shape.max_actions):
+            p_action[r, t_col] = remap_node_id(p_action[r, t_col])
+
+        p_pairwise = {
+            (s, t): pairwise[(s, t)][np.ix_(perms[s], perms[t])].copy()
+            for s, t in RELATION_TYPES
+        }
+        p_pairwise_mask = {
+            (s, t): pairwise_mask[(s, t)][np.ix_(perms[s], perms[t])].copy()
+            for s, t in RELATION_TYPES
+        }
+        p_global = global_feat.copy()
+        p_global[1] = float(inv_truck[round(p_global[1])]) if p_global[1] >= 0.0 else p_global[1]
+
+        obs_perm = _repack_observation(
+            shape, p_nodes, p_node_masks, p_action, p_action_mask, p_pairwise, p_pairwise_mask, p_global
+        )
+        with torch.no_grad():
+            out_orig = policy(torch.as_tensor(o0).unsqueeze(0))
+            out_perm = policy(torch.as_tensor(obs_perm).unsqueeze(0))
+
+        assert torch.allclose(out_orig.values, out_perm.values, atol=1e-5)
+        feasible_orig = out_orig.feasible_mask[0]
+        feasible_perm = out_perm.feasible_mask[0]
+        assert torch.equal(feasible_orig[act_perm], feasible_perm)
+        assert torch.allclose(
+            out_orig.logits[0, act_perm][feasible_perm],
+            out_perm.logits[0][feasible_perm],
+            atol=1e-5,
+        )
+    finally:
+        env.close()
+
+
+def test_v2_graphppo_variable_shape_with_populated_normalizer(variable_shape_envs):
+    train_cfg = load_config("EVRoutingEnv/config_files/trc/trc_mode1_joint_6t18c.yaml")
+    train_env = EventDrivenTruckEnv(train_cfg, verbose=False, enable_plotting=False)
+    try:
+        o_tr, _ = train_env.reset(seed=1)
+        policy = CanonicalActorCritic(
+            CanonicalPolicyConfig.from_env(
+                train_env,
+                state_encoder="hetero_graph",
+                action_head="complete_gcn",
+                hidden_dim=16,
+                encoder_output_dim=16,
+                encoder_layers=2,
+                action_head_layers=2,
+                action_entity_links=True,
+                id_free_features=True,
+                scale_invariant_gnn=True,
+                attention_action_pool=True,
+                goal_aware_action_features=True,
+                safety_mask=True,
+            )
+        )
+        o_tr2, _ = train_env.reset(seed=2)
+        policy.observe(torch.as_tensor(np.stack([o_tr, o_tr2]), dtype=torch.float32))
+        policy.eval()
+    finally:
+        train_env.close()
+
+    for env, obs in variable_shape_envs:
+        batch = torch.as_tensor(np.expand_dims(obs, 0), dtype=torch.float32)
+        mask = torch.as_tensor(np.expand_dims(policy_action_mask(env), 0), dtype=torch.bool)
+        actions, logp, values = policy.act(
+            batch, mask, deterministic=True, shape=env.canonical_shape
+        )
+        act_idx = int(actions[0].item())
+        assert bool(mask[0, act_idx].item())
+        assert torch.isfinite(logp).all()
+        assert torch.isfinite(values).all()
+
+
+def test_safety_mask_rules_and_fallback():
+    from algo.canonical_state import CanonicalTensors
+    from algo.graphppo_modules import apply_graphppo_safety_mask
+    from EVRoutingEnv.state.feasibility import ActionKind
+    from EVRoutingEnv.state.features import GLOBAL_FEATURES
+
+    kind_cust = float(list(ActionKind).index(ActionKind.CUSTOMER))
+    kind_chg = float(list(ActionKind).index(ActionKind.CHARGER))
+    kind_depot = float(list(ActionKind).index(ActionKind.DEPOT))
+    kind_charge = float(list(ActionKind).index(ActionKind.CHARGE))
+
+    # Synthetic 2-truck, 2-customer, 2-charger state:
+    # Active truck 0 at charger 100 with battery=120, cap=400, rem_payload=10.
+    # Truck 1 has rem_payload=2 (insufficient for remaining demand 8).
+    nodes = {
+        "truck": torch.zeros((1, 2, NODE_FEATURE_DIMS["truck"])),
+        "customer": torch.zeros((1, 2, NODE_FEATURE_DIMS["customer"])),
+        "charger": torch.zeros((1, 2, NODE_FEATURE_DIMS["charger"])),
+    }
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("current_node")] = 100.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("battery_kwh")] = 120.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("battery_capacity_kwh")] = 400.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("remaining_payload")] = 10.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("is_active")] = 1.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("depot_energy_kwh")] = 50.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("depot_travel_hours")] = 2.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("depot_reachable")] = 1.0
+    nodes["truck"][0, 0, TRUCK_FEATURES.index("route_destination")] = -1.0
+
+    nodes["truck"][0, 1, TRUCK_FEATURES.index("current_node")] = 200.0
+    nodes["truck"][0, 1, TRUCK_FEATURES.index("battery_kwh")] = 300.0
+    nodes["truck"][0, 1, TRUCK_FEATURES.index("battery_capacity_kwh")] = 400.0
+    nodes["truck"][0, 1, TRUCK_FEATURES.index("remaining_payload")] = 2.0
+    nodes["truck"][0, 1, TRUCK_FEATURES.index("route_destination")] = -1.0
+
+    for idx, (nid, dem, de) in enumerate([(10, 4.0, 200.0), (11, 4.0, 80.0)]):
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("node_id")] = float(nid)
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("demand")] = dem
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("status_code")] = 0.0
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("claimed_by")] = -1.0
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("preassigned_to")] = -1.0
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("sequence_position")] = -1.0
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("depot_energy_kwh")] = de
+        nodes["customer"][0, idx, CUSTOMER_FEATURES.index("depot_reachable")] = 1.0
+
+    for idx, (nid, dh) in enumerate([(100, 2.0), (101, 4.0)]):
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("node_id")] = float(nid)
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("available")] = 1.0
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("power_kw")] = 350.0
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("port_capacity")] = 2.0
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("depot_energy_kwh")] = 50.0
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("depot_travel_hours")] = dh
+        nodes["charger"][0, idx, CHARGER_FEATURES.index("depot_reachable")] = 1.0
+
+    pairwise = {
+        rel: torch.zeros((1, nodes[rel[0]].shape[1], nodes[rel[1]].shape[1], EDGE_FEATURE_DIM))
+        for rel in RELATION_TYPES
+    }
+    pairwise_mask = {
+        rel: torch.ones((1, nodes[rel[0]].shape[1], nodes[rel[1]].shape[1]), dtype=torch.bool)
+        for rel in RELATION_TYPES
+    }
+    # Customer 10 requires 100kWh -> escape 150kWh (stranding!); Customer 11 requires 40kWh -> escape 30kWh (safe!)
+    pairwise[("truck", "customer")][0, 0, :, :] = torch.tensor([[100.0, 2.0, 1.0], [40.0, 1.0, 1.0]])
+    pairwise[("customer", "charger")][0, 0, :, :] = torch.tensor([[150.0, 3.0, 1.0], [160.0, 3.5, 1.0]])
+    pairwise[("customer", "charger")][0, 1, :, :] = torch.tensor([[30.0, 0.8, 1.0], [40.0, 1.0, 1.0]])
+    # Charger 100 is 1.0h from customer 11; charger 101 is 3.0h from customer 11 (non-progressing loop)
+    pairwise[("charger", "customer")][0, 0, :, :] = torch.tensor([[100.0, 2.0, 1.0], [40.0, 1.0, 1.0]])
+    pairwise[("charger", "customer")][0, 1, :, :] = torch.tensor([[150.0, 3.0, 1.0], [120.0, 3.0, 1.0]])
+
+    # Actions: 0=cust 10 (stranding), 1=cust 11 (safe), 2=charger 101 (non-progressing), 3=depot (premature), 4=charge
+    action = torch.zeros((1, 5, ACTION_FEATURE_DIM))
+    action[0, 0, [0, 1, 3, 4, 5]] = torch.tensor([kind_cust, 10.0, 4.0, 100.0, 1.0])
+    action[0, 1, [0, 1, 3, 4, 5]] = torch.tensor([kind_cust, 11.0, 4.0, 40.0, 1.0])
+    action[0, 2, [0, 1, 4, 5]] = torch.tensor([kind_chg, 101.0, 30.0, 1.0])
+    action[0, 3, [0, 1, 4, 5]] = torch.tensor([kind_depot, 0.0, 50.0, 1.0])
+    action[0, 4, [0, 1, 2, 4, 5]] = torch.tensor([kind_charge, 100.0, 0.8, -1.0, 1.0])
+
+    gf = torch.zeros((1, len(GLOBAL_FEATURES)))
+    gf[0, GLOBAL_FEATURES.index("active_truck_id")] = 0.0
+    tensors = CanonicalTensors(
+        nodes=nodes,
+        node_masks={k: torch.ones((1, v.shape[1]), dtype=torch.bool) for k, v in nodes.items()},
+        action=action,
+        action_padding_mask=torch.ones((1, 5), dtype=torch.bool),
+        pairwise=pairwise,
+        pairwise_mask=pairwise_mask,
+        global_features=gf,
+    )
+    legal = tensors.feasible_action_mask()
+    masked = apply_graphppo_safety_mask(tensors, legal)[0]
+    assert bool(masked[0].item()) is False  # stranding customer blocked
+    assert bool(masked[1].item()) is True   # safe customer allowed
+    assert bool(masked[2].item()) is False  # non-progressing charger blocked
+    assert bool(masked[3].item()) is False  # premature depot blocked
+    assert bool(masked[4].item()) is True   # charge allowed
+
+    # When no work remains and depot is feasible, Rule 3 forces depot only.
+    nodes["customer"][:, :, CUSTOMER_FEATURES.index("status_code")] = 3.0
+    masked_done = apply_graphppo_safety_mask(tensors, legal)[0]
+    assert masked_done.tolist() == [False, False, False, True, False]
+
+    # Fallback: if only stranding action is legal, preserve it rather than emptying mask.
+    only_strand = torch.tensor([[True, False, False, False, False]])
+    assert torch.equal(apply_graphppo_safety_mask(tensors, only_strand), only_strand)
+
+
+def test_entropy_annealing_and_v2_checkpoint_roundtrip(tmp_path):
+    cfg = _make_small_trc_config(num_trucks=2, num_stops=4)
+    env = EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False)
+    env.reset(seed=3)
+    policy_cfg = CanonicalPolicyConfig.from_env(
+        env,
+        state_encoder="hetero_graph",
+        action_head="complete_gcn",
+        hidden_dim=16,
+        encoder_output_dim=16,
+        encoder_layers=1,
+        action_head_layers=1,
+        action_entity_links=True,
+        id_free_features=True,
+        scale_invariant_gnn=True,
+        attention_action_pool=True,
+        goal_aware_action_features=True,
+        safety_mask=True,
+    )
+    env.close()
+
+    ppo = CanonicalPPO(
+        policy_cfg,
+        PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            rollout_steps=16,
+            epochs=1,
+            minibatch_size=16,
+            entropy_coefficient=0.02,
+            entropy_end_coefficient=0.002,
+            smdp_discount_mode="exp_rate",
+            discount_rate=0.01,
+        ),
+        lambda: EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False),
+        device="cpu",
+    )
+    try:
+        hist = ppo.learn()
+        assert len(hist.policy_loss) == 2
+        assert all(math.isfinite(x) for x in hist.policy_loss)
+        ckpt_dir = tmp_path / "v2_ckpt"
+        ppo.save(ckpt_dir, prefix="best")
+        loaded = CanonicalActorCritic.load(ckpt_dir, prefix="best")
+        assert loaded.config.scale_invariant_gnn is True
+        assert loaded.config.attention_action_pool is True
+        assert loaded.config.goal_aware_action_features is True
+        assert loaded.config.safety_mask is True
+    finally:
+        ppo.close()

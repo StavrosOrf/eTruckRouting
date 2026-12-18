@@ -1,0 +1,48 @@
+{
+  "heuristic": {
+    "baseline": "heuristic",
+    "parameters": {
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8
+    }
+  },
+  "alns": {
+    "baseline": "alns",
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 5.0,
+      "energy_safety_factor": 1.15,
+      "target_soc": 1.0
+    }
+  },
+  "m2_10t3s_graphppo_s0": {
+    "checkpoint": "results/trc/mode2_train_v2/m2_10t3s_graphppo_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_graphppo_s1": {
+    "checkpoint": "results/trc/mode2_train_v2/m2_10t3s_graphppo_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_graphppo_s2": {
+    "checkpoint": "results/trc/mode2_train_v2/m2_10t3s_graphppo_s2",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_attention_s0": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_attention_s1": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_attention_s2": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s2",
+    "prefix": "best",
+    "deterministic": true
+  }
+}

@@ -44,6 +44,7 @@ class PPOConfig:
     value_clip_range: float = 0.2
     value_coefficient: float = 0.5
     entropy_coefficient: float = 0.01
+    entropy_end_coefficient: float | None = None
     max_grad_norm: float = 0.5
     target_kl: float | None = 0.05
     normalize_advantage: bool = True
@@ -117,6 +118,11 @@ class PPOConfig:
             raise ValueError("gae_lambda must lie in [0, 1]")
         if self.clip_range <= 0.0:
             raise ValueError("clip_range must be positive")
+        if self.entropy_end_coefficient is not None and (
+            not math.isfinite(self.entropy_end_coefficient)
+            or self.entropy_end_coefficient < 0.0
+        ):
+            raise ValueError("entropy_end_coefficient must be finite and nonnegative")
         if not math.isfinite(self.expert_coefficient) or self.expert_coefficient < 0:
             raise ValueError("expert_coefficient must be finite and nonnegative")
         if self.expert_batch_size < 1 or self.expert_decay_timesteps < 0:
@@ -1083,10 +1089,18 @@ class CanonicalPPO:
                     value_loss = 0.5 * F.mse_loss(values, returns)
 
                 entropy_mean = entropy.mean()
+                entropy_coef = config.entropy_coefficient
+                if config.entropy_end_coefficient is not None:
+                    horizon = config.schedule_timesteps or config.total_timesteps
+                    progress = min(1.0, max(0.0, self.total_steps / max(1, horizon)))
+                    entropy_coef = (
+                        config.entropy_coefficient
+                        + progress * (config.entropy_end_coefficient - config.entropy_coefficient)
+                    )
                 loss = (
                     policy_loss
                     + config.value_coefficient * value_loss
-                    - config.entropy_coefficient * entropy_mean
+                    - entropy_coef * entropy_mean
                 )
                 if expert_weight > 0:
                     expert_observations, expert_actions, expert_masks = self._expert_tensors

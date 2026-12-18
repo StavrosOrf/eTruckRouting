@@ -158,16 +158,58 @@ def _apply_id_free(
     )
 
 
+def _scale_invariant_global(tensors: CanonicalTensors) -> CanonicalTensors:
+    """Convert fleet-size and horizon-dependent global counts into bounded ratios."""
+    g = tensors.global_features.clone()
+    # Indices follow EVRoutingEnv.state.features.GLOBAL_FEATURES.
+    cust_total = g[:, 2].clamp_min(1.0)
+    max_steps = g[:, 9].clamp_min(1.0)
+    max_time = g[:, 15].clamp_min(1.0)
+    req_rev = g[:, 17].clamp_min(1.0)
+
+    g[:, 0] = g[:, 0] / max_time
+    g[:, 2] = 0.0
+    g[:, 3] = g[:, 3] / cust_total
+    g[:, 4] = g[:, 4] / cust_total
+    g[:, 5] = g[:, 5] / cust_total
+    g[:, 6] = g[:, 6] / cust_total
+    g[:, 8] = g[:, 8] / max_steps
+    g[:, 9] = 0.0
+    g[:, 10] = g[:, 10] / max_steps
+    g[:, 11] = 0.0
+    g[:, 12] = 0.0
+    g[:, 13] = 0.0
+    g[:, 14] = 0.0
+    g[:, 15] = 0.0
+    g[:, 16] = g[:, 16] / max_time
+    g[:, 17] = 0.0
+    g[:, 18] = g[:, 18] / req_rev
+    g[:, 19] = g[:, 19] / req_rev
+    g[:, 20] = g[:, 20] / req_rev
+    return CanonicalTensors(
+        nodes=tensors.nodes,
+        node_masks=tensors.node_masks,
+        action=tensors.action,
+        action_padding_mask=tensors.action_padding_mask,
+        pairwise=tensors.pairwise,
+        pairwise_mask=tensors.pairwise_mask,
+        global_features=g,
+    )
+
+
 class RunningStandardizer(nn.Module):
     """Running mean/variance per named feature block, updated from valid rows only."""
 
-    def __init__(self, widths: dict[str, int]) -> None:
+    def __init__(
+        self, widths: dict[str, int], *, safe_constant_zero: bool = False
+    ) -> None:
         super().__init__()
         for name, width in widths.items():
             self.register_buffer(f"{name}_mean", torch.zeros(width))
             self.register_buffer(f"{name}_var", torch.ones(width))
             self.register_buffer(f"{name}_count", torch.zeros(()))
         self._widths = dict(widths)
+        self.safe_constant_zero = bool(safe_constant_zero)
 
     @torch.no_grad()
     def _update(self, name: str, values: torch.Tensor) -> None:
@@ -201,7 +243,10 @@ class RunningStandardizer(nn.Module):
             return values
         mean = getattr(self, f"{name}_mean")
         var = getattr(self, f"{name}_var")
-        return torch.clamp((values - mean) / torch.sqrt(var + _EPSILON), -_CLIP, _CLIP)
+        out = torch.clamp((values - mean) / torch.sqrt(var + _EPSILON), -_CLIP, _CLIP)
+        if self.safe_constant_zero:
+            out = torch.where(var < 1e-4, torch.zeros_like(out), out)
+        return out
 
 
 class CanonicalNormalizer(RunningStandardizer):
@@ -212,7 +257,7 @@ class CanonicalNormalizer(RunningStandardizer):
     scaling can never become a confound in the architecture comparison.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, safe_constant_zero: bool = False) -> None:
         super().__init__(
             {
                 **{
@@ -222,7 +267,8 @@ class CanonicalNormalizer(RunningStandardizer):
                 "action": ACTION_FEATURE_DIM,
                 "pairwise": EDGE_FEATURE_DIM,
                 "global": GLOBAL_FEATURE_DIM,
-            }
+            },
+            safe_constant_zero=safe_constant_zero,
         )
 
     @torch.no_grad()
@@ -300,6 +346,7 @@ class _BaseStateEncoder(nn.Module):
         output_dim: int,
         *,
         id_free_features: bool = False,
+        safe_constant_zero: bool = False,
     ):
         super().__init__()
         for name, value in (("hidden_dim", hidden_dim), ("output_dim", output_dim)):
@@ -309,7 +356,7 @@ class _BaseStateEncoder(nn.Module):
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim
         self.id_free_features = bool(id_free_features)
-        self.normalizer = CanonicalNormalizer()
+        self.normalizer = CanonicalNormalizer(safe_constant_zero=safe_constant_zero)
 
     def observe(self, tensors: CanonicalTensors) -> None:
         self.normalizer.observe(tensors)
@@ -510,11 +557,13 @@ class _TypedMessagePassingLayer(nn.Module):
         hidden_dim: int,
         *,
         nonlinear_edge_messages: bool = False,
+        per_relation_attention: bool = False,
         edge_dim: int = EDGE_FEATURE_DIM,
         node_types: tuple[str, ...] = NODE_TYPES,
     ):
         super().__init__()
         self.nonlinear_edge_messages = nonlinear_edge_messages
+        self.per_relation_attention = per_relation_attention
         self.relations = tuple(
             (source, target) for source in node_types for target in node_types
         )
@@ -524,6 +573,15 @@ class _TypedMessagePassingLayer(nn.Module):
                 for relation in self.relations
             }
         )
+        if per_relation_attention:
+            self.edge_gates = nn.ModuleDict(
+                {
+                    _relation_key(relation): nn.Linear(edge_dim, 1)
+                    for relation in self.relations
+                }
+            )
+        else:
+            self.edge_gates = None
         self.updates = nn.ModuleDict(
             {
                 node_type: nn.Linear(2 * hidden_dim, hidden_dim)
@@ -559,13 +617,27 @@ class _TypedMessagePassingLayer(nn.Module):
             source, target = relation
             source_embed = node_embeddings[source]
             mask = pairwise_mask[relation]
-            linear = self.messages[_relation_key(relation)]
+            key = _relation_key(relation)
+            linear = self.messages[key]
             weight = linear.weight
             source_weight = weight[:, : source_embed.shape[-1]]
             edge_weight = weight[:, source_embed.shape[-1] :]
 
-            counted = mask.sum(dim=1).unsqueeze(-1).to(source_embed.dtype)
-            if self.nonlinear_edge_messages:
+            if self.per_relation_attention:
+                gate_logits = self.edge_gates[key](pairwise[relation]).squeeze(-1)
+                gate_logits = gate_logits.masked_fill(~mask, -1e9)
+                has_edge = mask.any(dim=1)
+                alpha = torch.softmax(gate_logits, dim=1) * mask.to(source_embed.dtype)
+                pooled_source = torch.einsum("bij,bih->bjh", alpha, source_embed)
+                pooled_edge = torch.einsum("bij,bije->bje", alpha, pairwise[relation])
+                summed = F.relu(
+                    pooled_source @ source_weight.t()
+                    + pooled_edge @ edge_weight.t()
+                    + linear.bias
+                ) * has_edge.unsqueeze(-1).to(source_embed.dtype)
+                counted = has_edge.unsqueeze(-1).to(source_embed.dtype)
+            elif self.nonlinear_edge_messages:
+                counted = mask.sum(dim=1).unsqueeze(-1).to(source_embed.dtype)
                 # Couple each source's state with its particular transport
                 # edge before summing. Affine pooling loses this association
                 # on dense relations: only source sums and edge sums survive.
@@ -576,6 +648,7 @@ class _TypedMessagePassingLayer(nn.Module):
                 messages = F.relu(projected_source.unsqueeze(2) + projected_edge)
                 summed = (messages * mask.unsqueeze(-1)).sum(dim=1)
             else:
+                counted = mask.sum(dim=1).unsqueeze(-1).to(source_embed.dtype)
                 # Sum source and edge features separately, then map once.
                 pooled_source = torch.einsum(
                     "bij,bih->bjh", mask.to(source_embed.dtype), source_embed
@@ -615,14 +688,22 @@ class HeteroGraphStateEncoder(_BaseStateEncoder):
         num_layers: int = 2,
         nonlinear_edge_messages: bool = False,
         id_free_features: bool = False,
+        scale_invariant_gnn: bool = False,
     ):
-        super().__init__(shape, hidden_dim, output_dim, id_free_features=id_free_features)
+        super().__init__(
+            shape,
+            hidden_dim,
+            output_dim,
+            id_free_features=id_free_features,
+            safe_constant_zero=scale_invariant_gnn,
+        )
         if (
             isinstance(num_layers, bool)
             or not isinstance(num_layers, int)
             or num_layers <= 0
         ):
             raise ValueError("num_layers must be a positive integer")
+        self.scale_invariant_gnn = bool(scale_invariant_gnn)
         edge_dim = EDGE_FEATURE_DIM + (IDENTITY_EDGE_DIM if id_free_features else 0)
         self.input_projections = nn.ModuleDict(
             {
@@ -634,6 +715,7 @@ class HeteroGraphStateEncoder(_BaseStateEncoder):
             _TypedMessagePassingLayer(
                 hidden_dim,
                 nonlinear_edge_messages=nonlinear_edge_messages,
+                per_relation_attention=self.scale_invariant_gnn,
                 edge_dim=edge_dim,
             )
             for _ in range(num_layers)
@@ -647,8 +729,14 @@ class HeteroGraphStateEncoder(_BaseStateEncoder):
             nn.ReLU(),
         )
 
+    def observe(self, tensors: CanonicalTensors) -> None:
+        if self.scale_invariant_gnn:
+            tensors = _scale_invariant_global(tensors)
+        super().observe(tensors)
+
     def forward(self, tensors: CanonicalTensors, *, return_nodes: bool = False):
-        normalized = self.normalizer(tensors)
+        norm_input = _scale_invariant_global(tensors) if self.scale_invariant_gnn else tensors
+        normalized = self.normalizer(norm_input)
         if self.id_free_features:
             normalized = _apply_id_free(normalized, tensors, append_identity_edges=True)
         node_embeddings = {
@@ -871,6 +959,7 @@ def build_state_encoder(
     num_layers: int = 2,
     nonlinear_edge_messages: bool = False,
     id_free_features: bool = False,
+    scale_invariant_gnn: bool = False,
 ) -> _BaseStateEncoder:
     """Construct one of the three canonical state encoders."""
     if not isinstance(encoder_type, str):
@@ -890,8 +979,14 @@ def build_state_encoder(
     options = {"num_layers": num_layers, "id_free_features": id_free_features}
     if normalized == "hetero_graph":
         options["nonlinear_edge_messages"] = nonlinear_edge_messages
-    elif nonlinear_edge_messages:
-        raise ValueError(
-            "nonlinear edge messages require the heterogeneous graph encoder"
-        )
+        options["scale_invariant_gnn"] = scale_invariant_gnn
+    else:
+        if nonlinear_edge_messages:
+            raise ValueError(
+                "nonlinear edge messages require the heterogeneous graph encoder"
+            )
+        if scale_invariant_gnn:
+            raise ValueError(
+                "scale_invariant_gnn requires the heterogeneous graph encoder"
+            )
     return builders[normalized](shape, hidden_dim, output_dim, **options)

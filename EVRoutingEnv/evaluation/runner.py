@@ -48,6 +48,7 @@ def run_evaluation_campaign(
     manifest: RunManifest,
     output_directory: str | Path,
     max_policy_steps: int | None = None,
+    truncate_on_max_steps: bool = False,
 ) -> CampaignArtifacts:
     """Evaluate every manifest seed and publish strict, immutable artifacts.
 
@@ -87,6 +88,7 @@ def run_evaluation_campaign(
                     episode_index=episode_index,
                     scenario_seed=scenario_seed,
                     max_policy_steps=max_policy_steps,
+                    truncate_on_max_steps=truncate_on_max_steps,
                 )
                 row_file.write(_strict_json(row) + "\n")
                 row_file.flush()
@@ -142,6 +144,7 @@ def _run_episode(
     episode_index: int,
     scenario_seed: int,
     max_policy_steps: int | None,
+    truncate_on_max_steps: bool = False,
 ) -> dict:
     environment = environment_factory()
     if environment is None:
@@ -160,8 +163,13 @@ def _run_episode(
         scenario_hash = canonical_json_sha256(scenario)
         terminated = False
         truncated = False
+        hit_step_limit = False
         while not (terminated or truncated):
             if max_policy_steps is not None and policy_calls >= max_policy_steps:
+                if truncate_on_max_steps:
+                    truncated = True
+                    hit_step_limit = True
+                    break
                 raise RuntimeError(
                     f"policy exceeded max_policy_steps={max_policy_steps} on "
                     f"scenario seed {scenario_seed}"
@@ -177,6 +185,10 @@ def _run_episode(
             episode_reward += reward_value
 
         metrics = extract_operational_metrics(environment).as_dict()
+        if hit_step_limit:
+            metrics["success"] = False
+            metrics["fleet_makespan"] = None
+            metrics["termination_reason"] = f"max_policy_steps_exceeded:{max_policy_steps}"
         row = {
             "schema_version": EPISODE_ROW_VERSION,
             "run_id": manifest.run_id,

@@ -148,6 +148,7 @@ def score_method(job: tuple) -> tuple[str, dict | None]:
         split,
         destination,
         max_policy_steps,
+        truncate_on_max_steps,
         argv,
     ) = job
     # One thread per worker. Torch defaults to one thread per core, so N method
@@ -201,6 +202,7 @@ def score_method(job: tuple) -> tuple[str, dict | None]:
         manifest=manifest,
         output_directory=target,
         max_policy_steps=max_policy_steps,
+        truncate_on_max_steps=truncate_on_max_steps,
     )
     summary = json.loads(artifacts.summary_path.read_text())
     aggregate = summary["aggregate"]
@@ -234,6 +236,12 @@ def main() -> None:
     )
     parser.add_argument("--max-policy-steps", type=int, default=1000)
     parser.add_argument(
+        "--truncate-on-max-steps",
+        action="store_true",
+        default=False,
+        help="Truncate looping episodes as failed instead of aborting the campaign.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -260,6 +268,7 @@ def main() -> None:
             arguments.split,
             str(destination),
             arguments.max_policy_steps,
+            arguments.truncate_on_max_steps,
             tuple(sys.argv),
         )
         for name, settings in methods.items()

@@ -26,7 +26,9 @@ for SCALE in 1t3s 10t3s 30t3s 50t3s; do
     --split test \
     --scenarios 200 \
     --methods "EVRoutingEnv/config_files/trc/trc_mode2_${SCALE}_methods.json" \
-    --workers 8 \
+    --workers 16 \
+    --max-policy-steps 2500 \
+    --truncate-on-max-steps \
     --output "results/trc/mode2_eval_${SCALE}"
 done
 
@@ -35,7 +37,7 @@ python scripts/evaluation/eval_trc_size_grid.py \
   --checkpoint results/trc/mode2_train/m2_10t3s_graphppo_s0 \
   --config EVRoutingEnv/config_files/trc/trc_mode2_10t3s.yaml \
   --scenarios 50 \
-  --workers 8 \
+  --workers 16 \
   --output results/trc/mode2_size_grid.json
 
 echo "[$(date -Is)] Mode II evaluation complete"

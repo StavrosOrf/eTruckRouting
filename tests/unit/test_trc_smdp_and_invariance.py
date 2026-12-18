@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -21,7 +23,12 @@ from EVRoutingEnv.baselines.heuristics.canonical_baselines import (
     GreedyHeuristicPolicy,
     HeuristicParameters,
 )
+from EVRoutingEnv.evaluation.artifacts import (
+    canonical_json_sha256,
+    collect_run_manifest,
+)
 from EVRoutingEnv.evaluation.metrics import extract_operational_metrics
+from EVRoutingEnv.evaluation.runner import run_evaluation_campaign
 from EVRoutingEnv.models.environment.event_driven_env import EventDrivenTruckEnv
 from EVRoutingEnv.state.action_mask import policy_action_mask
 from EVRoutingEnv.state.features import (
@@ -413,3 +420,77 @@ def test_zero_shot_variable_shape_forward_and_act(encoder_name, variable_shape_e
         assert bool(mask[0, act_idx].item())
         assert torch.isfinite(logp).all()
         assert torch.isfinite(values).all()
+
+
+def test_runner_truncate_on_max_steps_opt_in(tmp_path):
+    cfg = {"seed": 1}
+    cfg_sha = canonical_json_sha256(cfg)
+
+    class _LoopingEnv:
+        def __init__(self):
+            self.global_clock = 1.5
+            self.max_time = 100.0
+            self.termination_reason = None
+            self.invalid_action_count = 0
+            self.trucks = []
+            self.truck_states = {}
+            self.waiting_start_times = {}
+            self.event_queue = []
+            self.task_registry = SimpleNamespace(
+                tasks=lambda: [SimpleNamespace(is_served=False)]
+            )
+
+        def reset(self, seed=None):
+            return np.zeros(2, dtype=np.float32), {
+                "scenario": {"seed": seed, "config_sha256": cfg_sha}
+            }
+
+        def step(self, _action):
+            self.global_clock += 0.5
+            return np.zeros(2, dtype=np.float32), 0.0, False, False, {"successful": False}
+
+        def close(self):
+            pass
+
+    manifest = collect_run_manifest(
+        run_id="loop-test",
+        algorithm="loop-policy",
+        split="test",
+        command=("pytest",),
+        resolved_config=cfg,
+        scenario_seeds=[42],
+        repository_root=".",
+    )
+
+    with pytest.raises(RuntimeError, match="exceeded max_policy_steps=2"):
+        run_evaluation_campaign(
+            environment_factory=_LoopingEnv,
+            policy=lambda _env, _obs, _info: 0,
+            manifest=manifest,
+            output_directory=tmp_path / "strict",
+            max_policy_steps=2,
+            truncate_on_max_steps=False,
+        )
+    assert (tmp_path / "strict" / "failure.json").is_file()
+
+    artifacts = run_evaluation_campaign(
+        environment_factory=_LoopingEnv,
+        policy=lambda _env, _obs, _info: 0,
+        manifest=manifest,
+        output_directory=tmp_path / "truncated",
+        max_policy_steps=2,
+        truncate_on_max_steps=True,
+    )
+    assert artifacts.summary_path.is_file()
+    rows = [
+        json.loads(line)
+        for line in artifacts.episode_rows_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["truncated"] is True
+    assert row["terminated"] is False
+    assert row["success"] is False
+    assert row["fleet_makespan"] is None
+    assert row["termination_reason"] == "max_policy_steps_exceeded:2"
+    assert row["policy_calls"] == 2

@@ -25,7 +25,9 @@ python scripts/evaluation/run_canonical_campaign.py \
   --split test \
   --scenarios 200 \
   --methods EVRoutingEnv/config_files/trc/trc_ood_methods.json \
-  --workers 8 \
+  --workers 12 \
+  --max-policy-steps 1000 \
+  --truncate-on-max-steps \
   --output results/trc/ood_texas_test
 
 echo "[$(date -Is)] Evaluating OOD Pacific Northwest (200 test seeds)"
@@ -34,7 +36,9 @@ python scripts/evaluation/run_canonical_campaign.py \
   --split test \
   --scenarios 200 \
   --methods EVRoutingEnv/config_files/trc/trc_ood_methods.json \
-  --workers 8 \
+  --workers 12 \
+  --max-policy-steps 1000 \
+  --truncate-on-max-steps \
   --output results/trc/ood_pnw_test
 
 echo "[$(date -Is)] OOD evaluation complete"

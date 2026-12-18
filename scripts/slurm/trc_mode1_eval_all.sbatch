@@ -26,6 +26,8 @@ python scripts/evaluation/run_canonical_campaign.py \
   --scenarios 500 \
   --methods EVRoutingEnv/config_files/trc/trc_mode1_learned_methods.json \
   --workers 16 \
+  --max-policy-steps 1000 \
+  --truncate-on-max-steps \
   --output results/trc/mode1_learned_test
 
 echo "[$(date -Is)] Evaluating sens_soc5_s0 on 500 paired test seeds"
@@ -35,6 +37,8 @@ python scripts/evaluation/run_canonical_campaign.py \
   --scenarios 500 \
   --methods EVRoutingEnv/config_files/trc/trc_mode1_sens_soc5_methods.json \
   --workers 1 \
+  --max-policy-steps 1000 \
+  --truncate-on-max-steps \
   --output results/trc/mode1_sens_soc5_test
 
 echo "[$(date -Is)] Evaluating sens_duration_s0 on 500 paired test seeds"
@@ -44,6 +48,8 @@ python scripts/evaluation/run_canonical_campaign.py \
   --scenarios 500 \
   --methods EVRoutingEnv/config_files/trc/trc_mode1_sens_duration_methods.json \
   --workers 1 \
+  --max-policy-steps 1000 \
+  --truncate-on-max-steps \
   --output results/trc/mode1_sens_duration_test
 
 echo "[$(date -Is)] Mode I evaluation complete"

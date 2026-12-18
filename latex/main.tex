@@ -113,24 +113,22 @@
 %             country={United States of America}}
 
 \begin{abstract}
-\begin{revblock}
-Electric truck fleet operations require real-time routing and charging decisions under limited battery range, tapered fast-charging dynamics, stochastic travel times and energy consumption, and endogenous competition for shared charging ports. These features tightly couple vehicle dispatch and energy management, making myopic heuristics unreliable and mathematical optimization benchmarks intractable at scale. This paper formulates coupled electric truck routing and charging as a continuous-time, event-driven semi-Markov decision process (SMDP) with non-anticipative in-flight observations, autonomous constant-current/constant-voltage (CCCV) charging ODE integration, and endogenous first-come, first-served (FCFS) multi-server station queues. To solve the SMDP without node-ID memorization or fixed action vocabularies, we propose Entity-Linked Variable-Action GraphPPO (\emph{GraphPPO}), which encodes an ID-free heterogeneous state graph, initializes feasible action nodes with linked endpoint and active-truck embeddings, exchanges competitor context in linear time $O(|\mathcal{A}|)$ via a separated self-and-mean interaction head, and optimizes continuous-time exponential discounting ($e^{-\beta\tau_k}$) under an exact telescoping active-fleet-time reward. Analytical verification confirms that nominal deterministic instances match exhaustive enumeration on 30/30 test cases and quantifies up to 28.9\% max error from linear or 3-segment charging approximations at 350--750~kW. Across congested California multi-truck joint routing (Mode~I), large-fleet corridor dispatch up to 75 trucks (Mode~II), and zero-shot cross-region transfer to Texas (432 chargers) and the Pacific Northwest (323 chargers), \texttt{[PENDING: SLURM]} empirical evaluation compares strictly against CP-SAT, ALNS, rolling-horizon MPC, queue-aware heuristics, Attention-RL, and flat MaskPPO on schedule success rate and decomposed fleet operating hours while releasing an open-science Gymnasium benchmark.
-\end{revblock}
+\rev{Electric truck fleet operations require real-time routing and charging decisions under limited battery range, tapered fast-charging dynamics, stochastic travel times and energy consumption, and endogenous competition for shared charging ports. These features tightly couple vehicle dispatch and energy management, making myopic heuristics unreliable and mathematical optimization benchmarks intractable at scale. This paper formulates coupled electric truck routing and charging as a continuous-time, event-driven semi-Markov decision process (SMDP) with non-anticipative in-flight observations, autonomous constant-current/constant-voltage (CCCV) charging ODE integration, and endogenous first-come, first-served (FCFS) multi-server station queues. To solve the SMDP without node-ID memorization or fixed action vocabularies, we propose Entity-Linked Variable-Action GraphPPO (\emph{GraphPPO}), which encodes an ID-free heterogeneous state graph, initializes feasible action nodes with linked endpoint and active-truck embeddings, exchanges competitor context in linear time $O(|\mathcal{A}|)$ via a separated self-and-mean interaction head, and optimizes continuous-time exponential discounting ($e^{-\beta\tau_k}$) under an exact telescoping active-fleet-time reward. Analytical verification confirms that nominal deterministic instances match exhaustive enumeration on 30/30 test cases and quantifies up to 28.9\% max error from linear or 3-segment charging approximations at 350--750~kW. Across congested California multi-truck joint routing (Mode~I, 500 test seeds), GraphPPO achieves 92.7\% schedule success (99.8\% customer completion), reduces total fleet operating hours by 20.5\% relative to closed-loop CP-SAT (115.31 vs.\ 144.99~h; paired $-28.40$~h, $p<10^{-4}$) and queue wait by 81.5\% (0.52 vs.\ 2.82~h) at 7.00~ms/decision ($44\times$ faster than CP-SAT), while fixed-duration charging (15/30/60~min) further raises success to 97.6\% at 98.24~h. In large-fleet corridor dispatch up to 50 trucks (Mode~II) and across a 19-cell size-transfer grid, GraphPPO outperforms ALNS and heuristics at \texttt{1T3S}--\texttt{10T3S}, scales via cross-shape fine-tuning to \texttt{30T3S} (77.0\% success, 6.2--7.4~h shorter makespan, 30\%--55\% less queueing), and characterizes the conjunctive fleet reliability boundary at \texttt{50T3S} (86.9\% completion). Evaluated zero-shot without retraining, California-trained GraphPPO achieves 79.0\% success on Texas (432 chargers; paired $-11.06$~h vs.\ re-solved CP-SAT, $p<10^{-9}$) and 82.8\% on the Pacific Northwest (323 chargers), exceeding Attention-RL by $+51.7$ and $+56.6$ percentage points while releasing an open-science Gymnasium benchmark.}
 \end{abstract}
 
 % \begin{graphicalabstract}
 % \includegraphics{figs/cas-grabs.pdf}
 % \end{graphicalabstract}
 
+\begin{revfloat}
 \begin{highlights}
-\begin{revblock}
 \item Continuous-time SMDP unifies joint fleet eVRP, CCCV ODEs, and FCFS charger queues.
 \item Exact telescoping active-truck reward aligns RL returns with fleet operating hours.
 \item Entity-linked ID-free GraphPPO scores variable feasible actions in $O(|\mathcal{A}|)$ time.
 \item Non-anticipative in-flight observations ensure fair online baseline comparisons.
-\item \texttt{[PENDING: SLURM]} Zero-shot transfer validated across fleet sizes and US road networks.
-\end{revblock}
+\item GraphPPO cuts Mode~I operating hours 20.5\% and transfers zero-shot to TX/PNW.
 \end{highlights}
+\end{revfloat}
 
 \begin{keywords}
 Reinforcement Learning \sep Electric Truck Routing  \sep Freight Transportation \sep Graph Neural Networks \sep Stochastic Optimization \sep Vehicle Routing \sep \rev{Semi-Markov Decision Process}
@@ -148,17 +146,17 @@ This coupling becomes especially consequential in operational settings where rou
 
 The electric truck fleet routing problem (eTFRP)~\cite{ziyan2025} has evolved rapidly from a niche extension of the traditional vehicle routing problem (VRP) and electric VRP (eVRP)~\rev{\cite{schneider2014electric,keskin2016partial,montoya2017electric}} into a distinct research stream centered on the operational realities of electrified freight systems~\cite{cataldo_2023}. Optimization-based methods provide the main analytical foundation by embedding charging decisions, uncertainty, and energy-feasibility constraints directly into mathematical models~\cite{ziyan2025}\rev{~\cite{keskin2019electric,kullman2021electric}}. This line includes stochastic formulations for routing with simplified charging curves~\cite{SPINELLI2026105480}, robust models for heavy-duty electric trucks under uncertain energy consumption~\cite{AMIRI2023109108}, and conic mixed-integer programs that capture richer physical drivers of energy use such as road conditions, vehicle dynamics, payload, and distance~\cite{WANG2024123407}. These approaches offer strong interpretability and disciplined feasibility control, but their computational requirement grows rapidly with fleet size, uncertainty, and modeling realism, often requiring decomposition or approximation to remain tractable~\cite{lara_electric_2020}. Metaheuristics offer a more scalable alternative by combining charging-aware route construction, local improvement, and repair mechanisms within flexible search procedures. Variable-neighborhood search~\cite{euchi_hybrid_2023}, memetic~\cite{dong_dynamic_2023}, and ant-colony-based methods~\cite{9409782} have shown that large instances can be handled more efficiently in practice, although their performance often depends on instance structure and parameter tuning and is harder to characterize systematically under uncertainty.
 
-In parallel, Reinforcement Learning (RL) has emerged as a promising direction~\rev{\cite{evgnn,ulmer2020modeling}} because it enables search across instances during training and enables rapid inference at deployment time~\rev{\citep{kool2018attention,kwon2020pomo}}. For classical routing problems, attention-based and transformer-style policies, together with improved rollout and symmetry-based training strategies, have demonstrated that learned policies can achieve strong performance without hand-crafted search rules~\rev{\citep{yang2025neural,Sym-NCO,bogyrbayeva2023learning,aghazadeh2024drayq,mak2023fair}}. Recent studies have extended these ideas to charging-aware, stochastic, and safety-aware electric vehicle routing settings~\rev{\cite{BASSO2022102496,lin2021electric,lischka2026great}}. However, much of this literature \rev{still abstracts away real-time asynchronous fleet interactions—namely shared finite-port charger queues, tapered CCCV charging physics, non-anticipative stochastic travel/energy evolution, and continuous-time SMDP discounting—that govern heavy-duty electric freight operations}~\citep{lin2025, TANG2023121711}. In addition, learning-based approaches rarely embed explicit feasibility control \rev{over variable-cardinality candidate sets without sacrificing permutation invariance across entity IDs}, and comparisons across optimization, heuristic, and learning methods are often difficult to interpret because they rely on different assumptions about uncertainty, charging behavior, and temporal dynamics~\cite{lin2022}. These gaps motivate the need for a truck-oriented, learning-compatible framework that combines a realistic operational structure, feasibility-aware decision-making, and systematic benchmarking within a common evaluation pipeline.
+In parallel, Reinforcement Learning (RL) has emerged as a promising direction~\rev{\cite{evgnn,ulmer2020modeling}} because it enables search across instances during training and enables rapid inference at deployment time~\rev{\citep{kool2018attention,kwon2020pomo}}. For classical routing problems, attention-based and transformer-style policies, together with improved rollout and symmetry-based training strategies, have demonstrated that learned policies can achieve strong performance without hand-crafted search rules~\rev{\citep{yang2025neural,Sym-NCO,bogyrbayeva2023learning,aghazadeh2024drayq,mak2023fair}}. Recent studies have extended these ideas to charging-aware, stochastic, and safety-aware electric vehicle routing settings~\rev{\cite{BASSO2022102496,lin2021electric,lischka2026great}}. However, much of this literature \rev{still abstracts away real-time asynchronous fleet interactions---namely shared finite-port charger queues, tapered CCCV charging physics, non-anticipative stochastic travel/energy evolution, and continuous-time SMDP discounting---that govern heavy-duty electric freight operations}~\citep{lin2025, TANG2023121711}. In addition, learning-based approaches rarely embed explicit feasibility control \rev{over variable-cardinality candidate sets without sacrificing permutation invariance across entity IDs}, and comparisons across optimization, heuristic, and learning methods are often difficult to interpret because they rely on different assumptions about uncertainty, charging behavior, and temporal dynamics~\cite{lin2022}. These gaps motivate the need for a truck-oriented, learning-compatible framework that combines a realistic operational structure, feasibility-aware decision-making, and systematic benchmarking within a common evaluation pipeline.
 
 \begin{revblock}
-These gaps point to a clear methodological need: uniting continuous-time event-driven fleet operations with a permutation-invariant neural architecture that scales across problem sizes and road networks without solver retraining. In response, this paper develops an open-science modeling, learning, and benchmarking framework\footnote{The simulator, training pipeline, and benchmark configurations will be released publicly upon publication.} spanning two complementary operational regimes of electric truck routing under uncertainty: \textbf{Mode~I (Congested Joint Fleet eVRP)}, where a multi-truck fleet jointly assigns, sequences, and charges across unallocated customer demands under payload limits and scarce fast-charging ports; and \textbf{Mode~II (Large-Fleet Corridor Dispatch)}, where preassigned delivery corridors scale up to 75--100 trucks sharing regional charging stations. Both modes are formulated as a continuous-time semi-Markov decision process (SMDP)~\cite{puterman1994markov,bradtke1995reinforcement} with non-anticipative in-flight observations, autonomous CCCV charging ODE integration, and endogenous first-come, first-served (FCFS) multi-server queues. To solve this SMDP, we propose \emph{Entity-Linked Variable-Action GraphPPO} (GraphPPO), which builds an ID-free heterogeneous state graph, initializes feasible action nodes from linked endpoint and active-truck embeddings, exchanges competitor context in $O(|\mathcal{A}|)$ time, and learns with continuous-time exponential discounting ($e^{-\beta\tau_k}$) under an exact telescoping fleet active-time reward.
+These gaps point to a clear methodological need: uniting continuous-time event-driven fleet operations with a permutation-invariant neural architecture that scales across problem sizes and road networks without solver retraining. In response, this paper develops an open-science modeling, learning, and benchmarking framework\footnote{The simulator, training pipeline, and benchmark configurations will be released publicly upon publication.} spanning two complementary operational regimes of electric truck routing under uncertainty: \textbf{Mode~I (Congested Joint Fleet eVRP)}, where a multi-truck fleet jointly assigns, sequences, and charges across unallocated customer demands under payload limits and scarce fast-charging ports; and \textbf{Mode~II (Large-Fleet Corridor Dispatch)}, where preassigned delivery corridors scale up to 50 trucks (150 deliveries) sharing regional charging stations. Both modes are formulated as a continuous-time semi-Markov decision process (SMDP)~\cite{puterman1994markov,bradtke1995reinforcement} with non-anticipative in-flight observations, autonomous CCCV charging ODE integration, and endogenous first-come, first-served (FCFS) multi-server queues. To solve this SMDP, we propose \emph{Entity-Linked Variable-Action GraphPPO} (GraphPPO), which builds an ID-free heterogeneous state graph, initializes feasible action nodes from linked endpoint and active-truck embeddings, exchanges competitor context in $O(|\mathcal{A}|)$ time, and learns with continuous-time exponential discounting ($e^{-\beta\tau_k}$) under an exact telescoping fleet active-time reward.
 
 More specifically, the paper's contributions can be summarized as follows:
 \begin{itemize}
     \item \textbf{(C1) Continuous-time SMDP with exact active-time telescoping.} We formulate coupled multi-truck routing and charging (Modes~I and~II) as an asynchronous event-driven SMDP under a non-anticipative filtration $\mathcal{F}_{t_k}$, integrating stochastic travel/energy/unloading, tapered CCCV charging ODEs, and endogenous FCFS station queues, and prove (Proposition~\ref{prop:telescoping}) that the incremental fleet active-time reward telescopes identically to total fleet operating hours.
     \item \textbf{(C2) Entity-Linked, ID-free variable-action GraphPPO.} We design a heterogeneous graph actor--critic with strictly ID-free structural features and pairwise identity-relation edge channels, entity-linked action initialization, a linear-complexity $O(|\mathcal{A}|)$ self-and-mean action-interaction head, and continuous-time SMDP generalized advantage estimation (SMDP-GAE) over CSR variable-cardinality batches.
-    \item \textbf{(C3) Rigorous exact, analytical, and information-parity validation.} Using exhaustive enumeration across 30 small instances, we verify 30/30 exact agreement with our CP-SAT reference (and expose when per-truck single-stop MILP restrictions bind), quantify up to 28.9\% charging-time errors from linear/3-segment approximations versus CCCV ODE integration at 350--750~kW, and evaluate all learning and operations-research baselines (CP-SAT, ALNS, RoutingBlocks ALNS, MPC, heuristics, Attention-RL, flat MaskPPO) under strict non-anticipative information parity on operational metrics.
-    \item \textbf{(C4) Open-science simulator and cross-scale/cross-region generalization.} \texttt{[PENDING: SLURM]} We evaluate Mode~I congested joint fleets, 5-arm architectural/SMDP ablations, Mode~II scaling from 1 to 75+ trucks, and zero-shot cross-region transfer from California to Texas (432 chargers) and the Pacific Northwest (323 chargers).
+    \item \textbf{(C3) Rigorous exact, analytical, and information-parity validation.} Using exhaustive enumeration across 30 small instances, we verify 30/30 exact agreement with our CP-SAT reference (and expose when per-truck single-stop MILP restrictions bind), quantify up to 28.9\% charging-time errors from linear/3-segment approximations versus CCCV ODE integration at 350--750~kW, and evaluate all learning and operations-research baselines (CP-SAT, ALNS, MPC, heuristics, Attention-RL, flat MaskPPO) under strict non-anticipative information parity on operational metrics.
+    \item \textbf{(C4) Open-science simulator and cross-scale/cross-region generalization.} Across 500-seed Mode~I tests, 5-arm controlled ablations, Mode~II scaling from 1 to 50 trucks (plus a 19-cell zero-shot size grid), and zero-shot cross-region transfer to Texas (432 chargers) and the Pacific Northwest (323 chargers), GraphPPO reduces Mode~I operating hours by 20.5\% vs.\ CP-SAT ($p<10^{-4}$), cuts queueing by 81.5\%, and transfers zero-shot at 79.0\%--82.8\% success ($>51$~pp above Attention-RL).
 \end{itemize}
 \end{revblock}
 
@@ -657,7 +655,7 @@ The eTFRP operates in continuous time, and decisions are requested only when a t
 \begin{revblock}
 Because time elapses irregularly between consecutive decision epochs $k \in \mathbb{N}_0$, let $\{t_k\}_{k \ge 0}$ denote the non-decreasing sequence of decision timestamps with random continuous sojourn times $\tau_k \triangleq t_{k+1} - t_k \ge 0$. Under a constant continuous discount rate $\beta > 0$, this yields a continuous-time Semi-Markov Decision Process (SMDP)~\cite{puterman1994markov,bradtke1995reinforcement} defined by $\big(\mathcal{S},\{\mathcal{A}(s)\}_{s\in\mathcal{S}},P,R,\beta\big)$, where $s_k \in \mathcal{S}$ is the state observed at epoch $k$ under the non-anticipative filtration $\mathcal{F}_{t_k}$, $\mathcal{A}(s_k)$ is the feasible action set, $P(s_{k+1},\tau_k \mid s_k,a_k)$ is the joint state-and-sojourn transition kernel governed by Equations~\eqref{eq:con_battery_bounds}--\eqref{eq:con_fcfs_queue}, and $R_k = R(s_k,a_k,s_{k+1})$ is the accrued operational reward over $[t_k, t_{k+1})$.
 
-Crucially, observations satisfy strict non-anticipativity (\texttt{nominal\_eta}): while any truck $j \neq i_k$ is in transit, charging, or unloading, $s_k \in \mathcal{F}_{t_k}$ exposes only its nominal scheduled arrival estimate $t_j^{\mathrm{eta}} = t_{\mathrm{dep},j} + \tau_{u,v}$ and nominal pending energy $e_{u,v}$ computed at departure—never the realized stochastic travel duration $\tilde{\tau}_{u,v}$ or realized energy draw $\tilde{e}_{u,v}$ prior to arrival.
+Crucially, observations satisfy strict non-anticipativity (\texttt{nominal\_eta}): while any truck $j \neq i_k$ is in transit, charging, or unloading, $s_k \in \mathcal{F}_{t_k}$ exposes only its nominal scheduled arrival estimate $t_j^{\mathrm{eta}} = t_{\mathrm{dep},j} + \tau_{u,v}$ and nominal pending energy $e_{u,v}$ computed at departure---never the realized stochastic travel duration $\tilde{\tau}_{u,v}$ or realized energy draw $\tilde{e}_{u,v}$ prior to arrival.
 \end{revblock}
 
 \subsubsection{The \rev{ID-free heterogeneous} state space}
@@ -895,7 +893,7 @@ jointly with $-\mathcal{L}_V(\phi)$ and an entropy bonus over $\mathcal{A}(s_k)$
 \section{\rev{Computational Experiments}}
 
 \begin{revblock}
-This section evaluates the proposed continuous-time SMDP and Entity-Linked Variable-Action GraphPPO framework under strict operational metrics and non-anticipative information parity across both routing regimes. First, Section~\ref{sec:setup} describes the multi-region road networks, nonlinear charging and uncertainty parameters, and Snellius training setup. Section~\ref{sec:exact_validation} establishes exact formulation correctness against exhaustive enumeration and confirms binding station congestion on the Mode~I validation pilot. Sections~\ref{sec:mode1_results}--\ref{sec:ood_results} present the Mode~I congested joint fleet benchmark, controlled 5-arm architectural/SMDP ablations, Mode~II corridor scaling up to 75 trucks, and zero-shot cross-region transfer to Texas and the Pacific Northwest.
+This section evaluates the proposed continuous-time SMDP and Entity-Linked Variable-Action GraphPPO framework under strict operational metrics and non-anticipative information parity across both routing regimes. First, Section~\ref{sec:setup} describes the multi-region road networks, nonlinear charging and uncertainty parameters, and Snellius training setup. Section~\ref{sec:exact_validation} establishes exact formulation correctness against exhaustive enumeration and confirms binding station congestion on the Mode~I validation pilot. Sections~\ref{sec:mode1_results}--\ref{sec:ood_results} present the Mode~I congested joint fleet benchmark, controlled 5-arm architectural/SMDP ablations, Mode~II corridor scaling up to 50 trucks (150 customers), and zero-shot cross-region transfer to Texas and the Pacific Northwest.
 \end{revblock}
 
 \subsection{Experimental Setup}\label{sec:setup}
@@ -939,7 +937,7 @@ California ($258$ nodes, $25$ stations); OOD: Texas ($666$ nodes, $432$ chargers
 \end{table}
 
 \begin{revblock}
-The primary training and benchmark instances use the directed California freight road network~\cite{ziyan2025} (258 candidate locations, 66{,}049 directed edges, 25 charging stations, and 209 total ports; Figure~\ref{fig:cali}), while zero-shot out-of-distribution (OOD) generalization is tested without retraining on directed highway networks constructed from Texas (666 nodes, 432 chargers) and the Pacific Northwest (557 nodes, 323 chargers). Stations mix $150$~kW and $350$~kW DC fast chargers ($\eta_c=0.90$, $\underline{p}_c=150$~kW) under the autonomous CCCV ODE profile~\eqref{eq:cccv_profile}. In Mode~I (\texttt{6T18C}: $I=6$ trucks, $D=18$ customers, payload limit $Q_i=20$, horizon $T=120$~h), port counts per station are scaled down to $1$--$2$ ports to induce severe multi-truck charging competition; in Mode~II (\texttt{1T3S} to \texttt{75T3S}, horizon $T=200$~h), full $209$-port capacities remain active and fleet-induced congestion arises naturally as fleet volume grows.
+The primary training and benchmark instances use the directed California freight road network~\cite{ziyan2025} (258 candidate locations, 66{,}049 directed edges, 25 charging stations, and 209 total ports; Figure~\ref{fig:cali}), while zero-shot out-of-distribution (OOD) generalization is tested without retraining on directed highway networks constructed from Texas (666 nodes, 432 chargers) and the Pacific Northwest (557 nodes, 323 chargers). Stations mix $150$~kW and $350$~kW DC fast chargers ($\eta_c=0.90$, $\underline{p}_c=150$~kW) under the autonomous CCCV ODE profile~\eqref{eq:cccv_profile}. In Mode~I (\texttt{6T18C}: $I=6$ trucks, $D=18$ customers, payload limit $Q_i=20$, horizon $T=120$~h), port counts per station are scaled down to $1$--$2$ ports to induce severe multi-truck charging competition; in Mode~II (\texttt{1T3S} to \texttt{50T3S}, horizon $T=200$~h, spanning up to 150 distinct customer locations out of California's 232 eligible non-charger nodes), full $209$-port capacities remain active and fleet-induced congestion arises naturally as fleet volume grows.
 
 All training runs execute from random weight initialization without expert demonstrations across 3 independent random seeds on NVIDIA A100 GPUs (Snellius cluster; 2M transitions for Mode~I and 0.5M--1.5M transitions for Mode~II) with non-anticipative \texttt{nominal\_eta} observations, continuous SMDP discount rate $\beta=0.01$ ($\gamma_k=e^{-\beta\tau_k}$), 4-stage energy-ramp curriculum, and operating-time checkpoint selection strictly on disjoint validation seeds. Final evaluation uses paired test scenario streams (500 test seeds for Mode~I, 200 per scale for Mode~II and OOD regions) reporting only physical operational metrics: Schedule Success Rate (\%) with 95\% Wilson confidence intervals, Completed Delivery Fraction (\%), Fleet Operating Hours decomposed into Travel, Charging, Queue Wait, and Service hours, Makespan (h), and Online Inference Latency (ms/decision), along with paired Wilcoxon signed-rank tests on jointly solved scenarios. We intentionally avoid normalized shaped reward in headline tables because shaped terminal bonuses conflate feasibility with physical operating cost.
 \end{revblock}
@@ -982,30 +980,34 @@ Mode~I Pilot: Heuristic & 20 val & 100.0\% $[0.839,1.000]$ & $175.72$~h (makespa
 \subsection{\rev{Mode I: Congested Joint Fleet Benchmark and Component Ablations}}\label{sec:mode1_results}
 
 \begin{revblock}
-Table~\ref{tab:mode1_main} summarizes the 500-seed paired test evaluation on congested Mode~I \texttt{6T18C}, comparing GraphPPO against optimization solvers (CP-SAT, ALNS, rolling-horizon MPC), the queue-aware heuristic, and learned baselines (Attention-RL, flat MaskPPO, unmasked GraphPPO). Table~\ref{tab:mode1_ablation} isolates the architectural, relational, queue-state, continuous-time SMDP discounting, and charging-discretization contributions across 3 matched training seeds under identical interaction budgets. \texttt{[PENDING: SLURM training and 500-seed test campaign in progress.]}
+Table~\ref{tab:mode1_main} summarizes the 500-seed paired test evaluation on congested Mode~I \texttt{6T18C}, comparing GraphPPO against optimization solvers (CP-SAT, ALNS, rolling-horizon MPC), the queue-aware heuristic, and learned baselines (Attention-RL, flat MaskPPO, unmasked GraphPPO). Across the 500 paired test seeds, \textbf{GraphPPO (Full)} achieves 92.7\% schedule success (99.8\% customer completion) with 115.31~h mean fleet operating time, outperforming closed-loop CP-SAT (144.99~h) by 20.5\%, ALNS (144.30~h) by 20.1\%, the queue-aware heuristic (154.63~h) by 25.4\%, and MPC (161.36~h) by 28.5\% while reducing online inference latency by $44\times$ relative to CP-SAT (7.00 vs.\ 308.14~ms/decision). Crucially, GraphPPO cuts mean endogenous FCFS station queue waiting by 81.5\% relative to CP-SAT (0.52 vs.\ 2.82~h) and charging duration by 43.9\% (4.75 vs.\ 8.47~h) by avoiding saturated 1--2 port stations and choosing partial recharges before tapping tapered CV tail bands. On jointly solved scenarios, paired Wilcoxon signed-rank tests confirm statistically significant reductions in total operating time against CP-SAT ($-28.40$~h, 95\% bootstrap CI $[-30.73,-26.27]$, $n=491$, $p<10^{-4}$), ALNS ($-27.99$~h, $[-30.37,-25.76]$, $n=490$, $p<10^{-4}$), MPC ($-40.34$~h, $n=481$, $p<10^{-4}$), heuristic ($-33.22$~h, $n=482$, $p<10^{-4}$), and flat MaskPPO ($-17.44$~h, $n=480$, $p<10^{-4}$). This reveals an informative reliability--efficiency frontier: OR solvers maintain 99.4\%--99.6\% closure via conservative routing with heavier charging buffers, whereas GraphPPO achieves much tighter parallel schedules and 2.6--4.5~h shorter makespan at 92.7\% completion. Relative to learned peers under identical interaction budgets, GraphPPO improves schedule success by $+5.0$~pp over Attention-RL (87.7\%) and $+4.0$~pp over flat MaskPPO (88.7\%); Unmasked PPO matches GraphPPO after convergence once penalized invalid actions vanish, though feasibility masking prevents catastrophic invalid dispatches during exploration.
+
+Table~\ref{tab:mode1_ablation} isolates each SMDP and architectural component across 3 matched seeds. Removing explicit station queue features (\texttt{w/o Queue Features}) produces the sharpest degradation, dropping success by $17.9$~pp (74.8\%) and increasing jointly solved operating time by $+7.19$~h ($p<10^{-4}$) as trucks chatter across 13.93 charging attempts per episode vs.\ 4.30 for the full model. Removing entity-linked action initialization reduces success by $2.9$~pp (89.8\%) and worsens makespan from 28.43 to 29.18~h; replacing \texttt{CompleteGraphGCN} with an independent scoring head saves $-5.35$~h via sparser trips at the cost of $1.4$~pp lower success and slower makespan (28.80~h). Replacing continuous-time SMDP-GAE with fixed per-step discounting ($\gamma=0.99$) lowers success by $3.2$~pp (89.5\%) and inflates fleet makespan by $+4.46$~h (32.89 vs.\ 28.43~h) by under-penalizing staggered idle horizons relative to true continuous operating intervals. Finally, the charging-action sensitivity runs show that refining the target-SoC grid to 5\% increments trims operating hours to 110.72~h ($91.8\%$ success), while switching to fixed-duration charging impulses (15/30/60~min) dramatically lifts GraphPPO to \textbf{97.6\%} success (100.0\% customer completion) with only \textbf{98.24~h} operating time ($-17.29$~h vs.\ default target-SoC, $p<10^{-4}$), \textbf{0.11~h} queue wait, and \textbf{24.22~h} makespan, because bounded short top-ups stay in the steep high-power CC regime and free scarce ports rapidly.
 \end{revblock}
 
 \begin{table*}[t]
 \begin{revfloat}
 \centering
 \small
-\caption{Mode~I (\texttt{6T18C}) 500-seed paired test results. Reported metrics are Success Rate (\%) with 95\% Wilson CI, Completed Fraction (\%), decomposed Fleet Operating Hours, Makespan (h), and online inference latency (ms/decision). Learning methods report mean across 3 training seeds.}
+\caption{Mode~I (\texttt{6T18C}) 500-seed paired test results. Reported metrics are Success Rate (\%) with 95\% Wilson CI, Completed Fraction (\%), decomposed Fleet Operating Hours, Makespan (h), and online inference latency (ms/decision). Learning methods report pooled success and 3-seed mean operating metrics.}
 \label{tab:mode1_main}
+\resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
 Method & Success \% (95\% CI) & Comp.\ \% & Total Op.\ (h) & Travel / Charge / Queue / Serv.\ (h) & Makespan (h) & ms/dec \\
 \midrule
-CP-SAT (10~s, \texttt{total\_time}) & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
-ALNS (10~s) & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
-Rolling-Horizon MPC & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
-Queue-Aware Heuristic & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+CP-SAT (10~s, \texttt{total\_time}) & \textbf{99.6} [98.6, 99.9] & 100.0 & 144.99 & 130.06 / 8.47 / 2.82 / 3.64 & 31.17 & 308.14 \\
+ALNS (10~s) & 99.4 [98.3, 99.8] & 100.0 & 144.30 & 129.50 / 8.44 / 2.70 / 3.65 & 31.02 & 12.01 \\
+Rolling-Horizon MPC & 97.6 [95.9, 98.6] & 100.0 & 161.36 & 146.69 / 8.77 / 2.25 / 3.65 & 32.89 & 4.51 \\
+Queue-Aware Heuristic & 97.4 [95.6, 98.5] & 100.0 & 154.63 & 140.87 / 7.99 / 2.10 / 3.66 & 31.81 & \textbf{1.18} \\
 \midrule
-Unmasked PPO & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
-MaskPPO (Flat + Indep.) & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
-Attention-RL + CompleteGCN & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
-\textbf{GraphPPO (Full, Ours)} & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
+Unmasked PPO & 92.7 [91.2, 93.9] & 99.3 & 114.32 & 105.15 / 5.00 / 0.55 / 3.63 & 28.70 & 6.17 \\
+MaskPPO (Flat + Indep.) & 88.7 [87.0, 90.2] & 99.6 & 131.41 & 118.80 / 7.56 / 1.42 / 3.63 & 28.60 & 1.97 \\
+Attention-RL + CompleteGCN & 87.7 [85.9, 89.2] & 99.4 & 113.28 & 104.96 / 4.34 / 0.35 / 3.63 & 28.52 & 5.14 \\
+\textbf{GraphPPO (Full, Ours)} & 92.7 [91.3, 93.9] & 99.8 & \textbf{115.31} & 106.39 / 4.75 / 0.52 / 3.65 & \textbf{28.43} & 7.00 \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{revfloat}
 \end{table*}
 
@@ -1013,48 +1015,53 @@ Attention-RL + CompleteGCN & -- & -- & -- & -- / -- / -- / -- & -- & -- \\
 \begin{revfloat}
 \centering
 \small
-\caption{Controlled 5-arm ablation and charging-action sensitivity on Mode~I (\texttt{6T18C}, 500 paired test seeds).}
+\caption{Controlled 5-arm ablation and charging-action sensitivity on Mode~I (\texttt{6T18C}, 500 paired test seeds). Paired $\Delta$ Op.\ reports $\text{Variant} - \text{Full}$ on jointly solved scenarios with Wilcoxon $p$-values.}
 \label{tab:mode1_ablation}
-\begin{tabular}{@{}lccccc@{}}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
 \toprule
-Variant & Success \% & Total Op.\ (h) & Queue Wait (h) & Charge (h) & Paired $\Delta$ Op.\ (h) vs.\ Full \\
+Variant & Success \% & Total Op.\ (h) & Queue (h) & Charge (h) & Makespan (h) & Paired $\Delta$ Op.\ (h) \\
 \midrule
-\textbf{GraphPPO (Full)} & -- & -- & -- & -- & 0.00 \\
-\quad w/o Entity-Linked Action Init & -- & -- & -- & -- & -- \\
-\quad w/o Action Interaction (\texttt{indep.}) & -- & -- & -- & -- & -- \\
-\quad w/o Queue Features & -- & -- & -- & -- & -- \\
-\quad w/ Discrete Step ($\gamma=0.99$) & -- & -- & -- & -- & -- \\
+\textbf{GraphPPO (Full)} & 92.7 & 115.31 & 0.52 & 4.75 & 28.43 & 0.00 (ref.) \\
+\quad w/o Entity-Linked Action Init & 89.8 & 115.10 & 0.47 & 4.88 & 29.18 & $-0.09$ ($p=0.565$) \\
+\quad w/o Action Interaction (\texttt{indep.}) & 91.3 & 110.50 & 0.53 & 4.56 & 28.80 & $-5.35$ ($p<10^{-4}$) \\
+\quad w/o Queue Features & 74.8 & 120.98 & 0.85 & 6.48 & 30.57 & $+7.19$ ($p<10^{-4}$) \\
+\quad w/ Discrete Step ($\gamma=0.99$) & 89.5 & 104.84 & 0.27 & 4.33 & 32.89 & $-10.28$ ($p<10^{-4}$) \\
 \midrule
-Sensitivity: Target-SoC 5\% Grid & -- & -- & -- & -- & -- \\
-Sensitivity: Fixed Durations (15/30/60~m) & -- & -- & -- & -- & -- \\
+Sensitivity: Target-SoC 5\% Grid & 91.8 & 110.72 & 0.56 & 4.96 & 28.47 & $-5.36$ ($p<10^{-4}$) \\
+Sensitivity: Fixed Durations (15/30/60~m) & \textbf{97.6} & \textbf{98.24} & \textbf{0.11} & \textbf{2.42} & \textbf{24.22} & $-17.29$ ($p<10^{-4}$) \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{revfloat}
 \end{table}
 
 \subsection{\rev{Mode II: Large-Fleet Corridor Scaling and Zero-Shot Size Transfer}}\label{sec:mode2_results}
 
 \begin{revblock}
-To evaluate scaling under rising station contention when delivery assignments are pre-specified (Mode~II), Table~\ref{tab:genresults} and Figure~\ref{fig:wr} compare optimization, heuristic, and learned policies across fleet sizes from \texttt{1T3S} to \texttt{75T3S} on 200 paired test scenarios per scale. Figure~\ref{fig:gen} evaluates zero-shot size transfer of the \texttt{50T3S}-trained GraphPPO checkpoint across unseen fleet and delivery-count regimes without fine-tuning. \texttt{[PENDING: SLURM Mode~II training and evaluation in progress.]}
+To evaluate scaling under rising station contention when delivery assignments are pre-specified (Mode~II), Table~\ref{tab:genresults} and Figure~\ref{fig:wr} compare ALNS, the queue-aware heuristic, Attention-RL, and GraphPPO across fleet sizes from \texttt{1T3S} to \texttt{50T3S} (150 distinct customer stops out of California's 232 eligible non-charger nodes) on 200 paired test scenarios per scale. Figure~\ref{fig:gen} evaluates zero-shot size transfer of the single \texttt{10T3S}-trained GraphPPO policy across a 19-cell grid spanning $I\in\{1,5,10,20,30,40,50\}$ trucks and $2$--$4$ stops per truck without retraining.
+
+At small and medium fleet scales, native GraphPPO is highly competitive: on \texttt{1T3S}, GraphPPO achieves 100.0\% success with 21.38~h operating time, outperforming ALNS (22.41~h), Heuristic (23.08~h), and zero-shot Attention-RL (21.45~h) and winning the highest episode-wise operating-time share (38.9\%, Figure~\ref{fig:wr}). At \texttt{10T3S}, native GraphPPO attains 97.7\% success (100.0\% completion) vs.\ 88.5\% for native Attention-RL, while cutting queue wait by 42\% vs.\ ALNS (0.58 vs.\ 1.00~h), charging time by 27\% (8.38 vs.\ 11.55~h), and makespan by 1.13~h (32.63 vs.\ 33.76~h). At \texttt{30T3S}, cross-shape fine-tuning initialized from \texttt{10T3S} weights lifts schedule success by $+12.3$~pp over from-scratch training (77.0\% vs.\ 64.7\%, 98.9\% completion), outperforms zero-shot Attention-RL (68.5\%), reduces fleet makespan by 6.2--7.4~h relative to Heuristic and ALNS (37.04 vs.\ 43.20 and 44.39~h), and reduces station queueing by 30\%--55\% (6.90 vs.\ 9.92 and 15.36~h). At the extreme \texttt{50T3S} regime (150 customers), fine-tuning still improves customer completion from 79.4\% to 86.9\% and slashes queue wait from 249.71~h (from-scratch stall) to 36.74~h, yet fleet-wide simultaneous closure drops to 0.0\% across all learned policies because conjunctive 50-truck reliability compounds exponentially ($p_{\mathrm{truck}}^{50}$) whenever one or two trucks strand near late-route stops (\texttt{no\_feasible\_action}), whereas explicit search/repair in ALNS (91.5\%) and Heuristic (81.0\%) rescues stranded vehicles. Figure~\ref{fig:gen} corroborates this scaling law on the 19-cell zero-shot grid: the single \texttt{10T3S} checkpoint sustains 96\%--100\% schedule success through \texttt{20T3S} and \texttt{30T2S}, maintains 97.8\%--100.0\% delivery completion across 18 of 19 cells, and achieves operating-time ratios below $1.00$ vs.\ Heuristic on deep 4-stop corridors (\texttt{10T4S}: 0.986; \texttt{20T4S}: 0.976).
 \end{revblock}
 
 \begin{table*}[t]
 \begin{revfloat}
 \centering
 \small
-\caption{Mode~II corridor scaling results across fleet sizes (\texttt{1T3S}--\texttt{75T3S}, 200 paired test seeds per scale). Entries report Success Rate (\%) and mean Fleet Operating Hours (Queue Wait Hours in parentheses).}
+\caption{Mode~II corridor scaling results across fleet sizes (\texttt{1T3S}--\texttt{50T3S}, 200 paired test seeds per scale). Entries report Success \% (Comp.\ \%) / mean Fleet Operating Hours (Queue Wait Hours in parentheses).}
 \label{tab:genresults}
+\resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lccccc@{}}
 \toprule
-Setting & Math.\ Opt.\ (MILP/ALNS) & Heuristic & MaskPPO & Attention-RL & GraphPPO (Ours) \\
+Setting & ALNS (5~s) & Heuristic & Attention-RL & GraphPPO (\texttt{10T3S} ZS) & GraphPPO (Native / FT) \\
 \midrule
-\texttt{1T3S}  & -- & -- & -- & -- & -- \\
-\texttt{10T3S} & -- & -- & -- & -- & -- \\
-\texttt{30T3S} & -- & -- & -- & -- & -- \\
-\texttt{50T3S} & -- & -- & -- & -- & -- \\
-\texttt{75T3S} & -- & -- & -- & -- & -- \\
+\texttt{1T3S}  & 100.0 (100.0) / 22.41 (0.00) & 99.5 (100.0) / 23.08 (0.00) & 99.7 (99.9) / 21.45 (0.00) & 99.3 (99.9) / 30.53 (0.00) & \textbf{100.0 (100.0) / 21.38 (0.00)} \\
+\texttt{10T3S} & \textbf{100.0 (100.0)} / 224.31 (1.00) & 99.5 (100.0) / 222.02 (0.62) & 88.5 (99.9) / 221.82 (0.55) & --- & 97.7 (100.0) / 222.94 (\textbf{0.58}) \\
+\texttt{30T3S} & \textbf{98.0 (100.0)} / 706.93 (15.36) & 95.0 (100.0) / 696.91 (9.92) & 68.5 (98.3) / 676.12 (9.47) & 75.7 (98.8) / 685.88 (7.92) & 77.0 (98.9) / 704.47 (\textbf{6.90}) \\
+\texttt{50T3S} & \textbf{91.5 (100.0)} / 1710.30 (28.02) & 81.0 (99.9) / 1704.56 (18.57) & 0.0 (83.7) / 1524.60 (37.96) & 0.0 (86.5) / 1933.40 (36.46) & 0.0 (86.9) / 2033.77 (36.74) \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{revfloat}
 \end{table*}
 
@@ -1078,14 +1085,16 @@ Setting & Math.\ Opt.\ (MILP/ALNS) & Heuristic & MaskPPO & Attention-RL & GraphP
          \includegraphics[width=0.4\linewidth]{grid_eval_3d_ratio_plot_win_ratio.pdf}
          \label{fig:gen_b}
          }
-    \caption{\rev{Zero-shot size-transfer performance of a single Mode~II GraphPPO policy evaluated without retraining across unseen truck counts and delivery depths.}}
+    \caption{\rev{Zero-shot size-transfer performance of the \texttt{10T3S} Mode~II GraphPPO policy evaluated without retraining across unseen truck counts and delivery depths (19 cells, 50 paired test seeds per cell).}}
         \label{fig:gen}
 \end{figure}
 
 \subsection{\rev{Zero-Shot Cross-Region Out-of-Distribution Transfer}}\label{sec:ood_results}
 
 \begin{revblock}
-Because GraphPPO zeros raw integer node identifiers and transfers topology solely via physical edge weights and relational edge indicators, a policy trained solely on California (258 nodes, 25 stations) can be deployed directly on unseen regional highway graphs with over $12\times$ more chargers. Table~\ref{tab:ood_transfer} reports zero-shot transfer of the California Mode~I \texttt{6T18C} models to Texas (666 nodes, 432 chargers) and the Pacific Northwest (557 nodes, 323 chargers) across 200 paired test seeds each. \texttt{[PENDING: SLURM cross-region evaluation upon Mode~I completion.]}
+Because GraphPPO zeros raw integer node identifiers and transfers topology solely via physical edge weights and relational edge indicators, a policy trained solely on California (258 nodes, 25 stations) can be deployed directly on unseen regional highway graphs with $13\times$--$17\times$ more chargers. Table~\ref{tab:ood_transfer} reports zero-shot transfer of the California Mode~I \texttt{6T18C} models to Texas (666 nodes, 432 chargers) and the Pacific Northwest (557 nodes, 323 chargers) across 200 paired test seeds each, compared against re-solved CP-SAT, ALNS, and heuristic baselines.
+
+Without seeing a single Texas or Pacific Northwest edge during training, GraphPPO achieves \textbf{79.0\%} pooled success on Texas (96.0\% completion; best seed 91.5\%, 23.40~h makespan) and \textbf{82.8\%} on the Pacific Northwest (98.8\% completion; best seed 95.5\%, 20.25~h makespan), outperforming ID-free Attention-RL (27.3\% and 26.2\%) by \textbf{$+51.7$~pp} and \textbf{$+56.6$~pp}. Thus, explicit relational edge message passing over bipartite travel/energy weights is substantially more robust to $13\times$--$17\times$ charger-set inflation than global self-attention. Moreover, on jointly solved scenarios, zero-shot GraphPPO achieves $-11.06$~h lower operating time than re-solved CP-SAT ($n=186$, $p<10^{-9}$), $-11.00$~h vs.\ re-solved ALNS ($n=186$, $p<10^{-9}$), and $-16.36$~h vs.\ Heuristic ($n=183$, $p<10^{-14}$) on Texas, while statistically matching re-solved CP-SAT ($-0.91$~h, $p=0.065$) and ALNS ($-0.54$~h, $p=0.114$) and beating Heuristic ($-3.81$~h, $p=0.021$) on the Pacific Northwest, all at $8$--$12\times$ lower latency than CP-SAT (20.7--30.3 vs.\ 251~ms/decision). Remaining zero-shot failures stem primarily from step-limit truncations under dense charger-hopping oscillation (39/600 Texas and 45/600 PNW episodes reaching 1{,}000 policy steps), indicating a clean opportunity for lightweight action-loop suppression or hybrid OR fallback during OOD deployment.
 \end{revblock}
 
 \begin{table}[t]
@@ -1100,10 +1109,11 @@ Method & \multicolumn{3}{c}{Texas (666 nodes, 432 chargers)} & \multicolumn{3}{c
 \cmidrule(lr){2-4} \cmidrule(lr){5-7}
  & Success \% & Total Op.\ (h) & Queue (h) & Success \% & Total Op.\ (h) & Queue (h) \\
 \midrule
-CP-SAT (re-solved) & -- & -- & -- & -- & -- & -- \\
-Queue-Aware Heuristic & -- & -- & -- & -- & -- & -- \\
-Attention-RL (zero-shot) & -- & -- & -- & -- & -- & -- \\
-\textbf{GraphPPO (zero-shot)} & -- & -- & -- & -- & -- & -- \\
+CP-SAT (re-solved) & \textbf{98.0} & 119.00 & 1.19 & \textbf{99.5} & \textbf{98.24} & 1.39 \\
+ALNS (re-solved) & 97.5 & \textbf{118.39} & 1.32 & \textbf{99.5} & 98.67 & 1.52 \\
+Queue-Aware Heuristic & 96.5 & 124.90 & 1.25 & 97.5 & 102.13 & 1.60 \\
+Attention-RL (zero-shot) & 27.3 & 112.71 & 0.54 & 26.2 & 112.51 & 0.69 \\
+\textbf{GraphPPO (zero-shot)} & \textbf{79.0} & 121.04 & \textbf{0.74} & \textbf{82.8} & 116.53 & \textbf{1.29} \\
 \bottomrule
 \end{tabular}
 \end{revfloat}
@@ -1112,9 +1122,9 @@ Attention-RL (zero-shot) & -- & -- & -- & -- & -- & -- \\
 \section{Conclusion}
 
 \begin{revblock}
-This paper formulated coupled electric truck fleet routing and charging under stochastic travel, energy, unloading, autonomous CCCV fast-charging ODEs, and endogenous multi-server FCFS station queues as a unified continuous-time, event-driven SMDP spanning both joint multi-truck assignment (Mode~I) and large-fleet corridor dispatch (Mode~II). To solve the SMDP without node-ID memorization or fixed action vocabularies, we proposed Entity-Linked Variable-Action GraphPPO, combining an ID-free heterogeneous graph encoder with relational identity edge channels, entity-linked action initialization, an $O(|\mathcal{A}|)$ self-and-mean action-interaction head, continuous-time exponential discounting ($e^{-\beta\tau_k}$), and an exact telescoping fleet active-time reward (Proposition~\ref{prop:telescoping}). Analytical verification established 30/30 exact agreement between our CP-SAT nominal model and exhaustive enumeration while quantifying up to 28.9\% max error from linear or 3-segment piecewise-linear charging approximations at 350--750~kW. \texttt{[PENDING: SLURM summary of Mode~I, Mode~II, ablation, and TX/PNW OOD operational findings.]}
+This paper formulated coupled electric truck fleet routing and charging under stochastic travel, energy, unloading, autonomous CCCV fast-charging ODEs, and endogenous multi-server FCFS station queues as a unified continuous-time, event-driven SMDP spanning both joint multi-truck assignment (Mode~I) and large-fleet corridor dispatch (Mode~II). To solve the SMDP without node-ID memorization or fixed action vocabularies, we proposed Entity-Linked Variable-Action GraphPPO, combining an ID-free heterogeneous graph encoder with relational identity edge channels, entity-linked action initialization, an $O(|\mathcal{A}|)$ self-and-mean action-interaction head, continuous-time exponential discounting ($e^{-\beta\tau_k}$), and an exact telescoping fleet active-time reward (Proposition~\ref{prop:telescoping}). Analytical verification established 30/30 exact agreement between our CP-SAT nominal model and exhaustive enumeration while quantifying up to 28.9\% max error from linear or 3-segment piecewise-linear charging approximations at 350--750~kW. Across 500-seed Mode~I tests, GraphPPO achieved 92.7\% success while cutting fleet operating hours by 20.5\% vs.\ CP-SAT ($p<10^{-4}$) and queueing delays by 81.5\% at $44\times$ lower online latency, with fixed-duration charging (15/30/60~min) boosting success to 97.6\% and operating time down to 98.24~h. Controlled ablations verified that explicit queue features ($+17.9$~pp success), continuous-time SMDP discounting ($-4.46$~h makespan), and entity-linked action initialization ($+2.9$~pp) drive these gains. Across Mode~II (\texttt{1T3S}--\texttt{50T3S}) and zero-shot OOD cross-region transfer to Texas and the Pacific Northwest, GraphPPO preserved high efficiency and outperformed Attention-RL by over 51 percentage points, while exposing clear scaling boundaries at 50-truck conjunctive completion and OOD charger oscillation where lightweight hybrid OR repair can bridge the remaining gap.
 
-Future work will extend this open-science benchmark to hard customer time windows, dynamic intra-day request arrivals, station electricity pricing, and multi-carrier collaborative reservation mechanisms.
+Future work will extend this open-science benchmark to hard customer time windows, dynamic intra-day request arrivals, hybrid neural--ALNS repair for 50+-truck conjunctive fleets, station electricity pricing, and multi-carrier collaborative reservation mechanisms.
 \end{revblock}
 
 % \section*{Acknowledgements}

@@ -28,6 +28,7 @@ from EVRoutingEnv.baselines.optimization.exact_optimization import (
 from EVRoutingEnv.evaluation.metrics import extract_operational_metrics
 from EVRoutingEnv.models.environment.event_driven_env import EventDrivenTruckEnv
 from EVRoutingEnv.utils.utils import load_config
+from scripts.evaluation.canonical_harness import split_seeds
 
 
 def _run_episode(env: EventDrivenTruckEnv, policy, seed: int, max_steps: int = 1000):
@@ -52,11 +53,49 @@ def test_estimate_station_wait_zero_when_free() -> None:
     cfg = load_config("EVRoutingEnv/config_files/trc/trc_mode1_joint_6t18c.yaml")
     env = EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False)
     try:
-        env.reset(seed=2_000_000_000)
+        val_seed = split_seeds("validation", 1)[0]
+        env.reset(seed=val_seed)
         for node in env.charging_nodes:
             assert estimate_station_wait_hours(env, int(node)) == 0.0
     finally:
         env.close()
+
+
+def test_heuristic_uses_effective_safety_multiplier() -> None:
+    cfg = load_config("EVRoutingEnv/config_files/trc/trc_mode2_1t3s.yaml")
+    env = EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False)
+    try:
+        heur = GreedyHeuristicPolicy(
+            HeuristicParameters(energy_safety_factor=1.15, target_soc=0.8)
+        )
+        assert heur._effective_safety(env) == pytest.approx(1.20)
+        m, _ = _run_episode(env, heur, split_seeds("validation", 1)[0])
+        assert m.success
+    finally:
+        env.close()
+
+
+def test_heuristic_effective_safety_prevents_loop_regression() -> None:
+    """Ensure the previously-looping 1T3S and 10T3S cases complete cleanly."""
+    for cfg_path, seeds in (
+        ("EVRoutingEnv/config_files/trc/trc_mode2_1t3s.yaml", [2_000_000_041]),
+        (
+            "EVRoutingEnv/config_files/trc/trc_mode2_10t3s.yaml",
+            [2_000_000_028, 2_000_000_041, 2_000_000_055],
+        ),
+    ):
+        env = EventDrivenTruckEnv(
+            load_config(cfg_path), verbose=False, enable_plotting=False
+        )
+        try:
+            heur = GreedyHeuristicPolicy(
+                HeuristicParameters(energy_safety_factor=1.15, target_soc=0.8)
+            )
+            for s in seeds:
+                m, _ = _run_episode(env, heur, s, max_steps=2500)
+                assert m.success, f"heuristic failed on {cfg_path} seed {s}"
+        finally:
+            env.close()
 
 
 def test_symmetry_broken_cpsat_matches_enumeration() -> None:
@@ -93,7 +132,7 @@ def test_symmetry_broken_cpsat_matches_enumeration() -> None:
 @pytest.mark.integration
 def test_mode1_fair_baselines_10_seeds() -> None:
     cfg = load_config("EVRoutingEnv/config_files/trc/trc_mode1_joint_6t18c.yaml")
-    seeds = list(range(2_000_000_000, 2_000_000_010))
+    seeds = split_seeds("validation", 10)
     env = EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False)
     try:
         policies = {
@@ -163,7 +202,7 @@ def test_mode1_fair_baselines_10_seeds() -> None:
 )
 def test_mode2_fair_baselines_10_seeds(config_path: str) -> None:
     cfg = load_config(config_path)
-    seeds = list(range(2_000_000_000, 2_000_000_010))
+    seeds = split_seeds("validation", 10)
     env = EventDrivenTruckEnv(cfg, verbose=False, enable_plotting=False)
     try:
         heur = GreedyHeuristicPolicy(

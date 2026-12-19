@@ -197,7 +197,7 @@ class GreedyHeuristicPolicy:
         battery = float(truck.current_battery)
         capacity = float(truck.battery_capacity)
         origin = int(truck.current_node)
-        safety = self.parameters.energy_safety_factor
+        safety = self._effective_safety(env)
         charge_actions = by_kind.get(ActionKind.CHARGE, [])
         customer_actions = by_kind.get(ActionKind.CUSTOMER, [])
         charger_actions = by_kind.get(ActionKind.CHARGER, [])
@@ -310,6 +310,14 @@ class GreedyHeuristicPolicy:
         # truck drifting toward its final destination instead of shuttling.
         return int(env.joint_instance.depot_node)
 
+    def _effective_safety(self, env) -> float:
+        """Align energy headroom with the simulator's hard feasibility mask."""
+        safety = max(1.0, float(self.parameters.energy_safety_factor))
+        traffic = getattr(env, "traffic_config", None) or {}
+        if traffic.get("enable_energy_uncertainty", False):
+            safety = max(safety, float(traffic.get("max_energy_multiplier", 1.0)))
+        return safety
+
     def _leg_energy(self, env, origin: int, goal: int | None) -> float:
         """Energy to reach the goal *and* still reach a charger or the depot."""
         if goal is None:
@@ -328,7 +336,7 @@ class GreedyHeuristicPolicy:
         """Cheapest station from which the goal is reachable on a full battery."""
         if goal is None:
             return None
-        safety = self.parameters.energy_safety_factor
+        safety = self._effective_safety(env)
         onward = (
             0.0
             if goal == int(env.joint_instance.depot_node)
@@ -365,7 +373,7 @@ class GreedyHeuristicPolicy:
         )
         if not math.isfinite(best_approach):
             return False
-        safety = self.parameters.energy_safety_factor
+        safety = self._effective_safety(env)
         return capacity - safety * best_approach >= safety * onward
 
     @staticmethod

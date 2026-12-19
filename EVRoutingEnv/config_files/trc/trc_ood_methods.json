@@ -10,7 +10,8 @@
     "baseline": "alns",
     "parameters": {
       "objective": "total_time",
-      "time_limit_seconds": 10.0,
+      "iterations": 50000,
+      "time_limit_seconds": 60.0,
       "energy_safety_factor": 1.15,
       "target_soc": 0.8,
       "respect_planned_routes": true,
@@ -21,7 +22,7 @@
     "baseline": "cpsat",
     "parameters": {
       "objective": "total_time",
-      "time_limit_seconds": 10.0,
+      "time_limit_seconds": 60.0,
       "workers": 4,
       "energy_safety_factor": 1.15,
       "target_soc": 0.8,

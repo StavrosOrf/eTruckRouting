@@ -12,7 +12,9 @@
       "objective": "total_time",
       "time_limit_seconds": 10.0,
       "energy_safety_factor": 1.15,
-      "target_soc": 1.0
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
     }
   },
   "cpsat": {
@@ -21,7 +23,10 @@
       "objective": "total_time",
       "time_limit_seconds": 10.0,
       "workers": 4,
-      "energy_safety_factor": 1.15
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
     }
   },
   "graphppo_full_s0": {

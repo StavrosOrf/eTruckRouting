@@ -32,6 +32,9 @@ from EVRoutingEnv.baselines.heuristics.canonical_baselines import (
     _travel_hours,
     decode_feasible_actions,
 )
+from EVRoutingEnv.baselines.heuristics.route_charging import (
+    plan_route_charging_action,
+)
 from EVRoutingEnv.baselines.optimization.exact_optimization import (
     PlanSolution,
     expected_station_wait,
@@ -57,11 +60,12 @@ class ALNSParameters:
     reaction_factor: float = 0.35
     average_charging_power_kw: float = 300.0
     energy_safety_factor: float = 1.15
-    target_soc: float = 1.0
+    target_soc: float = 0.8
     objective: str = "total_time"
     seed: int = 0
     replan_on_completion: bool = True
-    respect_planned_routes: bool = False
+    respect_planned_routes: bool = True
+    use_route_charging_dp: bool = True
     # Price each charging stop at the stations' expected wait (Section 5.5).
     queue_aware: bool = False
 
@@ -416,6 +420,28 @@ def solve_alns_plan(env, parameters: ALNSParameters | None = None) -> PlanSoluti
     if not problem.customers or not problem.trucks:
         return PlanSolution({}, "EMPTY", None, None, 0.0)
 
+    # Mode II (sequential preassigned): every truck's customer sequence is
+    # uniquely fixed by (preassigned_to, sequence_position), so construct the
+    # fixed routes directly without running no-op destroy/repair iterations.
+    if problem.sequence_position:
+        fixed_routes: dict[int, list[int]] = {
+            truck.truck_id: [] for truck in problem.trucks
+        }
+        for node in problem.customers:
+            owner = problem.owner.get(node)
+            if owner in fixed_routes:
+                fixed_routes[owner].append(node)
+        for route in fixed_routes.values():
+            route.sort(key=lambda node: problem.sequence_position.get(node, 0))
+        fixed_cost = problem.solution_cost(fixed_routes)
+        return PlanSolution(
+            routes=fixed_routes,
+            status="HEURISTIC_0_ITERATIONS",
+            objective_hours=fixed_cost if math.isfinite(fixed_cost) else None,
+            best_bound_hours=None,
+            wall_seconds=time.perf_counter() - started,
+        )
+
     # Seeded per scenario so a replay of the same scenario reproduces the plan.
     rng = random.Random((parameters.seed, int(env.scenario_seed)).__hash__())
 
@@ -578,14 +604,19 @@ class ALNSPolicy:
             by_kind.setdefault(candidate.kind, []).append(candidate)
 
         self._decisions += 1
-        goal = self._next_planned_stop(env, plan, truck)
+        remaining = self._remaining_planned_stops(env, plan, truck)
+        goal = remaining[0] if remaining else None
+        depot_node = int(env.joint_instance.depot_node)
         if (
             goal is None
             and self.parameters.respect_planned_routes
             and planned_route_can_return(env, plan, truck)
         ):
-            goal = int(env.joint_instance.depot_node)
-        if goal is None:
+            goal = depot_node
+            route_for_dp = [depot_node]
+        elif goal is not None:
+            route_for_dp = remaining + [depot_node]
+        else:
             self._fallbacks += 1
             goal = self.navigator._select_goal(
                 env,
@@ -593,18 +624,33 @@ class ALNSPolicy:
                 by_kind.get(ActionKind.CUSTOMER, []),
                 by_kind.get(ActionKind.DEPOT, []),
             )
+            route_for_dp = [int(goal)] if goal is not None else []
+
+        if self.parameters.use_route_charging_dp and route_for_dp:
+            dp_action = plan_route_charging_action(
+                env,
+                truck,
+                route_for_dp,
+                candidates,
+                by_kind,
+                energy_safety_factor=self.parameters.energy_safety_factor,
+            )
+            if dp_action is not None:
+                return dp_action
         return self.navigator.navigate_toward(env, truck, goal, candidates, by_kind)
 
-    def _next_planned_stop(self, env, plan: PlanSolution, truck) -> int | None:
-        """First stop on this truck's route that the fleet still owes."""
+    def _remaining_planned_stops(self, env, plan: PlanSolution, truck) -> list[int]:
+        """All stops still owed on this truck's route that fit remaining payload."""
         route = plan.routes.get(truck.truck_id, [])
         if not route:
-            return None
+            return []
         payload = (
             float(truck.remaining_payload)
             if truck.remaining_payload is not None
             else math.inf
         )
+        stops: list[int] = []
+        used_payload = 0.0
         for node in route:
             try:
                 task = env.task_registry.task_for_node(int(node))
@@ -614,7 +660,16 @@ class ALNSPolicy:
                 continue
             if task.status is TaskStatus.CLAIMED and task.claimed_by != truck.truck_id:
                 continue
-            if float(task.demand) > payload + 1e-9:
+            demand = float(task.demand)
+            if demand > payload + 1e-9:
                 continue
-            return int(node)
-        return None
+            if used_payload + demand > payload + 1e-9:
+                continue
+            stops.append(int(node))
+            used_payload += demand
+        return stops
+
+    def _next_planned_stop(self, env, plan: PlanSolution, truck) -> int | None:
+        """First stop on this truck's route that the fleet still owes."""
+        remaining = self._remaining_planned_stops(env, plan, truck)
+        return remaining[0] if remaining else None

@@ -819,3 +819,34 @@ def test_entropy_annealing_and_v2_checkpoint_roundtrip(tmp_path):
         assert loaded.config.safety_mask is True
     finally:
         ppo.close()
+
+
+def test_bfd_payload_can_fit_and_permutation_invariance():
+    from algo.graphppo_modules import _payload_can_fit
+
+    demands = torch.tensor([[3.5, 3.5, 2.5]])
+    valid = torch.tensor([[True, True, True]])
+    caps_bad = torch.tensor([[8.8, 1.7]])
+    caps_ok = torch.tensor([[8.8, 3.6]])
+
+    assert bool(_payload_can_fit(caps_bad, demands, valid, torch.tensor([False]))[0].item()) is False
+    assert bool(_payload_can_fit(caps_ok, demands, valid, torch.tensor([False]))[0].item()) is True
+    assert bool(_payload_can_fit(caps_bad, demands, valid, torch.tensor([True]))[0].item()) is True
+
+    # Permutation invariance over both bins and demand items
+    assert bool(
+        _payload_can_fit(
+            caps_bad[:, [1, 0]],
+            demands[:, [2, 0, 1]],
+            valid[:, [2, 0, 1]],
+            torch.tensor([False]),
+        )[0].item()
+    ) is False
+    assert bool(
+        _payload_can_fit(
+            caps_ok[:, [1, 0]],
+            demands[:, [1, 2, 0]],
+            valid[:, [1, 2, 0]],
+            torch.tensor([False]),
+        )[0].item()
+    ) is True

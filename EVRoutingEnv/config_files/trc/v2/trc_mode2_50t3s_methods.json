@@ -6,13 +6,38 @@
       "target_soc": 0.8
     }
   },
+  "mpc": {
+    "baseline": "mpc",
+    "parameters": {
+      "horizon": 4,
+      "branching": 4,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "use_route_charging_dp": true,
+      "coordinate_fleet": true
+    }
+  },
   "alns": {
     "baseline": "alns",
     "parameters": {
       "objective": "total_time",
       "time_limit_seconds": 5.0,
       "energy_safety_factor": 1.15,
-      "target_soc": 1.0
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
+    }
+  },
+  "cpsat": {
+    "baseline": "cpsat",
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 5.0,
+      "workers": 1,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
     }
   },
   "m2_50t3s_graphppo_s0": {

@@ -448,6 +448,8 @@ class MPCParameters:
     target_soc: float = 0.90
     unserved_penalty_hours: float = 50.0
     failure_penalty_hours: float = 500.0
+    use_route_charging_dp: bool = True
+    coordinate_fleet: bool = True
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -456,17 +458,13 @@ class MPCParameters:
 class RollingHorizonMPCPolicy:
     """Receding-horizon controller over the deterministic nominal model.
 
-    At every decision the controller enumerates the customers the active truck
-    may still claim, scores each as the first stop of a bounded nominal rollout
-    (travel + service + energy-implied recharge time, plus a penalty for stops
-    the horizon cannot cover), and commits only to the best next goal -- the
-    standard receding-horizon contract.
-
-    Execution reuses the tuned heuristic's energy-safe navigation, so the
-    controller and the greedy baseline differ only in *which* stop they choose,
-    not in how safely they drive there.  Planning over raw actions instead made
-    the controller strand trucks, which measured the execution layer rather
-    than the lookahead.
+    At every decision the controller rolls out candidate stop sequences up to
+    ``horizon`` stops ahead (scoring travel + service + realistic charger detour
+    with CCCV charging and observable live queue wait on the first step),
+    coordinates fleet dispatch so redundant idle trucks stay at the depot when
+    active trucks already cover remaining demand, and executes the first step
+    of the best horizon suffix via the route-aware charging DP (falling back to
+    the shared energy-safe navigator).
     """
 
     name = "rolling_horizon_mpc"
@@ -491,6 +489,9 @@ class RollingHorizonMPCPolicy:
         )
 
     def __call__(self, env, observation=None, info=None) -> int:
+        from EVRoutingEnv.baselines.heuristics.route_charging import (
+            plan_route_charging_action,
+        )
         from EVRoutingEnv.baselines.optimization.exact_optimization import (
             refuse_unrevealed_requests,
         )
@@ -502,18 +503,187 @@ class RollingHorizonMPCPolicy:
         for candidate in candidates:
             by_kind.setdefault(candidate.kind, []).append(candidate)
 
-        goal = self._plan_goal(env, truck)
-        if goal is None:
-            goal = self.navigator._select_goal(
-                env,
-                truck,
-                by_kind.get(ActionKind.CUSTOMER, []),
-                by_kind.get(ActionKind.DEPOT, []),
+        depot_node = int(env.joint_instance.depot_node)
+
+        # Mode II (sequential preassigned): fixed customer order per truck.
+        # Apply receding-horizon route-aware charging DP over the next
+        # ``horizon`` stops (plus depot if all remaining stops fit).
+        if getattr(env, "sequential_routing", False):
+            window = self._sequential_window(env, truck)
+            if window:
+                goal = window[0]
+                if self.parameters.use_route_charging_dp:
+                    dp_action = plan_route_charging_action(
+                        env,
+                        truck,
+                        window,
+                        candidates,
+                        by_kind,
+                        energy_safety_factor=self.parameters.energy_safety_factor,
+                    )
+                    if dp_action is not None:
+                        return dp_action
+                return self.navigator.navigate_toward(
+                    env, truck, goal, candidates, by_kind
+                )
+            return self.navigator.navigate_toward(
+                env, truck, depot_node, candidates, by_kind
             )
+
+        # Mode I (joint fleet): fleet-aware receding-horizon rollout.
+        planned_suffix = self._plan_sequence(env, truck, by_kind)
+        if planned_suffix:
+            goal = planned_suffix[0]
+            if self.parameters.use_route_charging_dp:
+                dp_action = plan_route_charging_action(
+                    env,
+                    truck,
+                    planned_suffix,
+                    candidates,
+                    by_kind,
+                    energy_safety_factor=self.parameters.energy_safety_factor,
+                )
+                if dp_action is not None:
+                    return dp_action
+            return self.navigator.navigate_toward(env, truck, goal, candidates, by_kind)
+
+        goal = self.navigator._select_goal(
+            env,
+            truck,
+            by_kind.get(ActionKind.CUSTOMER, []),
+            by_kind.get(ActionKind.DEPOT, []),
+        )
         return self.navigator.navigate_toward(env, truck, goal, candidates, by_kind)
+
+    def _sequential_window(self, env, truck) -> list[int]:
+        """Upcoming preassigned stops for ``truck`` truncated to ``horizon``."""
+        depot_node = int(env.joint_instance.depot_node)
+        payload = (
+            float(truck.remaining_payload)
+            if truck.remaining_payload is not None
+            else math.inf
+        )
+        tasks = [
+            task
+            for task in env.task_registry.tasks()
+            if task.preassigned_to == truck.truck_id
+            and task.status not in (TaskStatus.SERVED, TaskStatus.IN_SERVICE)
+            and not (
+                task.status is TaskStatus.CLAIMED and task.claimed_by != truck.truck_id
+            )
+        ]
+        tasks.sort(
+            key=lambda task: (
+                task.sequence_position if task.sequence_position is not None else 0
+            )
+        )
+        remaining: list[int] = []
+        used = 0.0
+        for task in tasks:
+            demand = float(task.demand)
+            if used + demand > payload + 1e-9:
+                continue
+            remaining.append(int(task.node_id))
+            used += demand
+        if not remaining:
+            return [depot_node]
+        if len(remaining) <= self.parameters.horizon:
+            return remaining + [depot_node]
+        return remaining[: self.parameters.horizon]
+
+    def _other_active_truck_coverage(
+        self, env, truck, options: list[int]
+    ) -> tuple[bool, list[int]]:
+        """Check whether already-active trucks cover remaining demand.
+
+        Returns ``(active_trucks_suffice, voronoi_options_for_this_truck)``.
+        """
+        depot_node = int(env.joint_instance.depot_node)
+        other_active = [
+            t
+            for t in env.trucks
+            if t.truck_id != truck.truck_id
+            and not t.is_complete
+            and not t.failed
+            and (int(t.current_node) != depot_node or t.route_destination is not None)
+        ]
+        if not other_active:
+            return False, options
+
+        # Compute net remaining payload for each active truck, accounting for
+        # any task already claimed by it (conservative).
+        claimed_by_truck: dict[int, float] = {}
+        unassigned_demand = 0.0
+        for task in env.task_registry.tasks():
+            if task.status is TaskStatus.UNASSIGNED:
+                unassigned_demand += float(task.demand)
+            elif task.status is TaskStatus.CLAIMED:
+                claimed_by_truck[task.claimed_by] = (
+                    claimed_by_truck.get(task.claimed_by, 0.0) + float(task.demand)
+                )
+
+        # Avoid subtracting demand twice if a truck's remaining_payload only
+        # decrements on delivery completion.
+        other_free_payload = 0.0
+        for t in other_active:
+            rem = (
+                float(t.remaining_payload)
+                if t.remaining_payload is not None
+                else math.inf
+            )
+            if math.isfinite(rem):
+                other_free_payload += max(0.0, rem - claimed_by_truck.get(t.truck_id, 0.0))
+            else:
+                other_free_payload = math.inf
+                break
+
+        # Active trucks suffice if they can carry all remaining unassigned demand
+        # (with a small buffer so we don't starve a late high-demand customer).
+        active_suffice = other_free_payload >= unassigned_demand - 1e-9
+
+        # Voronoi partition: keep options that are closer to this truck than to
+        # any other active truck (using nominal travel time from reference node).
+        origin = int(truck.current_node)
+        voronoi: list[int] = []
+        for node in options:
+            own_dist = _travel_hours(env, origin, node)
+            demand = _demand_for_node(env, node)
+            best_other = math.inf
+            for t in other_active:
+                rem = (
+                    float(t.remaining_payload)
+                    if t.remaining_payload is not None
+                    else math.inf
+                )
+                net_rem = (
+                    rem - claimed_by_truck.get(t.truck_id, 0.0)
+                    if math.isfinite(rem)
+                    else math.inf
+                )
+                if net_rem < demand - 1e-9:
+                    continue
+                ref = (
+                    int(t.route_destination)
+                    if t.route_destination is not None
+                    else int(t.current_node)
+                )
+                d = _travel_hours(env, ref, node)
+                if d < best_other:
+                    best_other = d
+            if own_dist <= best_other + 1e-9:
+                voronoi.append(node)
+        return active_suffice, voronoi
 
     def _plan_goal(self, env, truck) -> int | None:
         """Choose the next stop by bounded rollout over the nominal model."""
+        seq = self._plan_sequence(env, truck, {})
+        return seq[0] if seq else None
+
+    def _plan_sequence(
+        self, env, truck, by_kind: dict[ActionKind, list[CandidateAction]]
+    ) -> list[int]:
+        """Choose the best horizon stop sequence via bounded nominal rollout."""
+        depot_node = int(env.joint_instance.depot_node)
         capacity = float(truck.battery_capacity)
         payload = (
             float(truck.remaining_payload)
@@ -529,7 +699,32 @@ class RollingHorizonMPCPolicy:
             and math.isfinite(_travel_hours(env, int(truck.current_node), node))
         ]
         if not options:
-            return None
+            return []
+
+        if self.parameters.coordinate_fleet:
+            # Never hold back a truck that already owns a claimed customer.
+            has_own_claim = any(
+                task.status is TaskStatus.CLAIMED and task.claimed_by == truck.truck_id
+                for task in env.task_registry.tasks()
+            )
+            if not has_own_claim:
+                active_suffice, voronoi = self._other_active_truck_coverage(
+                    env, truck, options
+                )
+                if active_suffice:
+                    if not voronoi:
+                        if by_kind.get(ActionKind.DEPOT):
+                            return [depot_node]
+                    else:
+                        # Prefer customers in this truck's Voronoi cell, but if
+                        # this truck is idle at the depot and active trucks can
+                        # already cover everything comfortably, only dispatch if
+                        # a customer is substantially closer to the depot than
+                        # to any active truck.
+                        is_idle_at_depot = int(truck.current_node) == depot_node
+                        if is_idle_at_depot and by_kind.get(ActionKind.DEPOT):
+                            return [depot_node]
+                        options = voronoi
 
         state = _NominalState(
             node=int(truck.current_node),
@@ -539,28 +734,36 @@ class RollingHorizonMPCPolicy:
             clock=0.0,
             pending=frozenset(options),
         )
-        best_node = options[0]
+        # Rank first-step candidates by nominal travel time so deep branching
+        # remains fast even on large instances.
+        first_candidates = sorted(
+            options,
+            key=lambda node: _travel_hours(env, state.node, node),
+        )
         best_cost = math.inf
-        for node in options:
-            successor = self._advance(env, state, node)
-            cost = successor.clock + self._rollout(
+        best_seq: list[int] = [first_candidates[0]]
+        for node in first_candidates:
+            successor = self._advance(env, state, node, is_first_step=True)
+            rem_cost, rem_seq = self._rollout(
                 env, successor, self.parameters.horizon - 1
             )
+            cost = successor.clock + rem_cost
             if cost < best_cost:
                 best_cost = cost
-                best_node = node
-        return best_node
+                best_seq = [node] + rem_seq
+        return best_seq
 
-    def _rollout(self, env, state: _NominalState, depth: int) -> float:
+    def _rollout(
+        self, env, state: _NominalState, depth: int
+    ) -> tuple[float, list[int]]:
+        depot_node = int(env.joint_instance.depot_node)
         if not state.pending:
-            travel = _travel_hours(env, state.node, int(env.joint_instance.depot_node))
-            return (
-                travel
-                if math.isfinite(travel)
-                else self.parameters.failure_penalty_hours
-            )
+            travel = _travel_hours(env, state.node, depot_node)
+            if math.isfinite(travel):
+                return travel, [depot_node]
+            return self.parameters.failure_penalty_hours, []
         if depth <= 0:
-            return self.parameters.unserved_penalty_hours * len(state.pending)
+            return self.parameters.unserved_penalty_hours * len(state.pending), []
 
         reachable = [
             node
@@ -569,21 +772,32 @@ class RollingHorizonMPCPolicy:
             and math.isfinite(_travel_hours(env, state.node, node))
         ]
         if not reachable:
-            return self.parameters.unserved_penalty_hours * len(state.pending)
+            return self.parameters.unserved_penalty_hours * len(state.pending), []
         reachable.sort(key=lambda node: _travel_hours(env, state.node, node))
 
-        best = math.inf
+        best_cost = math.inf
+        best_seq: list[int] = []
         for node in reachable[: self.parameters.branching]:
-            successor = self._advance(env, state, node)
-            best = min(
-                best,
-                (successor.clock - state.clock)
-                + self._rollout(env, successor, depth - 1),
-            )
-        return best
+            successor = self._advance(env, state, node, is_first_step=False)
+            rem_cost, rem_seq = self._rollout(env, successor, depth - 1)
+            total = (successor.clock - state.clock) + rem_cost
+            if total < best_cost:
+                best_cost = total
+                best_seq = [node] + rem_seq
+        return best_cost, best_seq
 
-    def _advance(self, env, state: _NominalState, node: int) -> _NominalState:
-        """Nominal transition priced with the simulator's own charging curve."""
+    def _advance(
+        self,
+        env,
+        state: _NominalState,
+        node: int,
+        is_first_step: bool = False,
+    ) -> _NominalState:
+        """Nominal transition priced with realistic charger detour and CCCV curve."""
+        from EVRoutingEnv.baselines.heuristics.route_charging import (
+            _best_charger_detour_cost,
+        )
+
         energy = _energy(env, state.node, node)
         travel = _travel_hours(env, state.node, node)
         if not math.isfinite(energy) or not math.isfinite(travel):
@@ -591,34 +805,48 @@ class RollingHorizonMPCPolicy:
                 state, clock=state.clock + self.parameters.failure_penalty_hours
             )
         safety = self.parameters.energy_safety_factor
-        recharge_hours = 0.0
         battery = state.battery - energy
-        if battery < safety * energy or battery < 0.0:
-            # The nominal plan must pay for the charge this leg implies, using
-            # the same nonlinear taper the simulator will actually apply.
-            fastest = max(
-                env.charging_nodes,
-                key=lambda charger: float(
-                    env.charging_station.charger_power_kw.get(int(charger), 0.0)
-                ),
-                default=None,
+        leg_hours = travel
+        if state.battery < safety * energy or battery < 0.0:
+            detour_cost = _best_charger_detour_cost(
+                env,
+                state.node,
+                node,
+                state.battery,
+                state.capacity,
+                self.parameters.target_soc,
+                energy_safety_factor=safety,
+                include_live_wait=is_first_step,
+                limit=8,
             )
             target = self.parameters.target_soc * state.capacity
-            if fastest is not None:
-                recharge_hours = nominal_charge_hours(
-                    env,
-                    int(fastest),
-                    max(0.0, battery) / max(state.capacity, 1e-9),
-                    self.parameters.target_soc,
-                    state.capacity,
+            if detour_cost is not None:
+                leg_hours = detour_cost
+            else:
+                fastest = max(
+                    env.charging_nodes,
+                    key=lambda charger: float(
+                        env.charging_station.charger_power_kw.get(int(charger), 0.0)
+                    ),
+                    default=None,
                 )
+                recharge_hours = 0.0
+                if fastest is not None:
+                    recharge_hours = nominal_charge_hours(
+                        env,
+                        int(fastest),
+                        max(0.0, battery) / max(state.capacity, 1e-9),
+                        self.parameters.target_soc,
+                        state.capacity,
+                    )
+                leg_hours = travel + recharge_hours
             battery = max(target - energy, 0.0)
         return _NominalState(
             node=node,
             battery=battery,
             capacity=state.capacity,
             payload=state.payload - _demand_for_node(env, node),
-            clock=state.clock + travel + recharge_hours + _service_hours(env, node),
+            clock=state.clock + leg_hours + _service_hours(env, node),
             pending=state.pending - {node},
         )
 

@@ -1,22 +1,103 @@
 {
   "heuristic": {
     "baseline": "heuristic",
-    "parameters": {"energy_safety_factor": 1.15, "target_soc": 0.8}
+    "parameters": {
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8
+    }
+  },
+  "mpc": {
+    "baseline": "mpc",
+    "parameters": {
+      "horizon": 4,
+      "branching": 4,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "use_route_charging_dp": true,
+      "coordinate_fleet": true
+    }
   },
   "alns": {
     "baseline": "alns",
-    "parameters": {"objective": "total_time", "time_limit_seconds": 5.0, "energy_safety_factor": 1.15, "target_soc": 1.0}
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 5.0,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
+    }
   },
-  "m2_50t3s_graphppo_s0": {"checkpoint": "results/trc/mode2_train/m2_50t3s_graphppo_s0", "prefix": "best", "deterministic": true},
-  "m2_50t3s_graphppo_s1": {"checkpoint": "results/trc/mode2_train/m2_50t3s_graphppo_s1", "prefix": "best", "deterministic": true},
-  "m2_50t3s_graphppo_s2": {"checkpoint": "results/trc/mode2_train/m2_50t3s_graphppo_s2", "prefix": "best", "deterministic": true},
-  "m2_50t3s_ft_s0": {"checkpoint": "results/trc/mode2_ft/m2_50t3s_ft_s0", "prefix": "best", "deterministic": true},
-  "m2_50t3s_ft_s1": {"checkpoint": "results/trc/mode2_ft/m2_50t3s_ft_s1", "prefix": "best", "deterministic": true},
-  "m2_50t3s_ft_s2": {"checkpoint": "results/trc/mode2_ft/m2_50t3s_ft_s2", "prefix": "best", "deterministic": true},
-  "m2_10t3s_graphppo_s0": {"checkpoint": "results/trc/mode2_train/m2_10t3s_graphppo_s0", "prefix": "best", "deterministic": true},
-  "m2_10t3s_graphppo_s1": {"checkpoint": "results/trc/mode2_train/m2_10t3s_graphppo_s1", "prefix": "best", "deterministic": true},
-  "m2_10t3s_graphppo_s2": {"checkpoint": "results/trc/mode2_train/m2_10t3s_graphppo_s2", "prefix": "best", "deterministic": true},
-  "m2_10t3s_attention_s0": {"checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s0", "prefix": "best", "deterministic": true},
-  "m2_10t3s_attention_s1": {"checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s1", "prefix": "best", "deterministic": true},
-  "m2_10t3s_attention_s2": {"checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s2", "prefix": "best", "deterministic": true}
+  "cpsat": {
+    "baseline": "cpsat",
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 5.0,
+      "workers": 1,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
+    }
+  },
+  "m2_50t3s_graphppo_s0": {
+    "checkpoint": "results/trc/mode2_train/m2_50t3s_graphppo_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_50t3s_graphppo_s1": {
+    "checkpoint": "results/trc/mode2_train/m2_50t3s_graphppo_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_50t3s_graphppo_s2": {
+    "checkpoint": "results/trc/mode2_train/m2_50t3s_graphppo_s2",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_50t3s_ft_s0": {
+    "checkpoint": "results/trc/mode2_ft/m2_50t3s_ft_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_50t3s_ft_s1": {
+    "checkpoint": "results/trc/mode2_ft/m2_50t3s_ft_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_50t3s_ft_s2": {
+    "checkpoint": "results/trc/mode2_ft/m2_50t3s_ft_s2",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_graphppo_s0": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_graphppo_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_graphppo_s1": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_graphppo_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_graphppo_s2": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_graphppo_s2",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_attention_s0": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_attention_s1": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "m2_10t3s_attention_s2": {
+    "checkpoint": "results/trc/mode2_train/m2_10t3s_attention_s2",
+    "prefix": "best",
+    "deterministic": true
+  }
 }

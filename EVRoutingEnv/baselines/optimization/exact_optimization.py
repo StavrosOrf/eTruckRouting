@@ -22,6 +22,7 @@ rather than a missing implementation.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import asdict, dataclass
 
 from EVRoutingEnv.baselines.heuristics.canonical_baselines import (
@@ -32,6 +33,9 @@ from EVRoutingEnv.baselines.heuristics.canonical_baselines import (
     _energy,
     _travel_hours,
     decode_feasible_actions,
+)
+from EVRoutingEnv.baselines.heuristics.route_charging import (
+    plan_route_charging_action,
 )
 from EVRoutingEnv.models.core.customer import TaskStatus
 
@@ -75,8 +79,10 @@ class ExactPlannerParameters:
     workers: int = 4
     average_charging_power_kw: float = 300.0
     energy_safety_factor: float = 1.15
+    target_soc: float = 0.8
     replan_on_completion: bool = True
-    respect_planned_routes: bool = False
+    respect_planned_routes: bool = True
+    use_route_charging_dp: bool = True
     # ``makespan`` minimizes the longest single route; ``total_time`` minimizes
     # the sum over trucks. They are different plans: makespan balances the two
     # routes even when that costs fleet hours. Whichever the campaign reports as
@@ -158,6 +164,54 @@ def solve_nominal_plan(
     ]
     if not tasks or not trucks:
         return PlanSolution({}, "EMPTY", None, None, 0.0)
+
+    # Mode II (sequential preassigned): each truck's visit order is uniquely
+    # fixed by (preassigned_to, sequence_position), so we construct the exact
+    # fixed routes directly instead of building an O(N^2 K) MIP.
+    if getattr(env, "sequential_routing", False):
+        started = time.perf_counter()
+        depot_node = int(env.joint_instance.depot_node)
+        routes: dict[int, list[int]] = {}
+        route_costs: list[float] = []
+        for truck in trucks:
+            seq = sorted(
+                (task for task in tasks if task.preassigned_to == truck.truck_id),
+                key=lambda task: (
+                    task.sequence_position if task.sequence_position is not None else 0
+                ),
+            )
+            order = [int(task.node_id) for task in seq]
+            routes[truck.truck_id] = order
+            if not order:
+                route_costs.append(0.0)
+                continue
+            path = [depot_node, *order, depot_node]
+            cost = 0.0
+            for src, dst in zip(path, path[1:]):
+                travel = _travel_hours(env, src, dst)
+                energy = _energy(env, src, dst)
+                if not math.isfinite(travel) or not math.isfinite(energy):
+                    cost = math.inf
+                    break
+                recharge = energy / max(parameters.average_charging_power_kw, 1.0)
+                cost += travel + recharge + energy * wait_per_kwh
+            if math.isfinite(cost):
+                cost += sum(float(task.base_service_time) for task in seq)
+            route_costs.append(cost)
+        if any(not math.isfinite(c) for c in route_costs):
+            return PlanSolution({}, "INFEASIBLE", None, None, time.perf_counter() - started)
+        objective_hours = (
+            sum(route_costs)
+            if parameters.objective == "total_time"
+            else max(route_costs, default=0.0)
+        )
+        return PlanSolution(
+            routes=routes,
+            status="OPTIMAL",
+            objective_hours=objective_hours,
+            best_bound_hours=objective_hours,
+            wall_seconds=time.perf_counter() - started,
+        )
 
     nodes = [depot] + [int(task.node_id) for task in tasks]
     demands = [0.0] + [float(task.demand) for task in tasks]
@@ -261,6 +315,42 @@ def solve_nominal_plan(
             for arc, literal in arcs_by_truck[truck.truck_id].items():
                 model.Add(literal == int(arc in required))
 
+    # Exact lexicographic symmetry breaking over identical unencumbered trucks:
+    # truck i may visit customer j only if truck i-1 visits some customer k < j.
+    # This eliminates all K! truck-permutation symmetries without losing any
+    # distinct solution under either total_time or makespan.
+    if (
+        len(trucks) > 1
+        and not getattr(env, "sequential_routing", False)
+        and all(
+            getattr(task, "preassigned_to", None) is None
+            and getattr(task, "claimed_by", None) is None
+            for task in tasks
+        )
+        and len(
+            {
+                (
+                    int(truck.current_node),
+                    round(float(truck.current_battery), 3),
+                    round(float(truck.payload_capacity), 6),
+                    round(float(truck.remaining_payload), 6)
+                    if truck.remaining_payload is not None
+                    else -1.0,
+                )
+                for truck in trucks
+            }
+        )
+        == 1
+    ):
+        for i in range(1, len(trucks)):
+            prev_id = trucks[i - 1].truck_id
+            curr_id = trucks[i].truck_id
+            for j in range(1, size):
+                model.AddBoolOr(
+                    [visit[(curr_id, j)].Not()]
+                    + [visit[(prev_id, k)] for k in range(1, j)]
+                )
+
     if parameters.objective == "total_time":
         model.Minimize(sum(leg_costs))
     else:
@@ -321,7 +411,7 @@ class MathematicalProgrammingPolicy:
             heuristic_parameters
             or HeuristicParameters(
                 energy_safety_factor=self.parameters.energy_safety_factor,
-                target_soc=1.0,
+                target_soc=self.parameters.target_soc,
                 demand_weight=2.0,
             )
         )
@@ -389,17 +479,19 @@ class MathematicalProgrammingPolicy:
             by_kind.setdefault(candidate.kind, []).append(candidate)
 
         self._decisions += 1
-        goal = self._next_planned_stop(env, plan, truck)
+        remaining = self._remaining_planned_stops(env, plan, truck)
+        goal = remaining[0] if remaining else None
+        depot_node = int(env.joint_instance.depot_node)
         if (
             goal is None
             and self.parameters.respect_planned_routes
             and planned_route_can_return(env, plan, truck)
         ):
-            goal = int(env.joint_instance.depot_node)
-        if goal is None:
-            # The plan has nothing left for this truck, so the execution layer
-            # picks the stop instead. Counting this is what keeps "executed the
-            # optimal plan" honest.
+            goal = depot_node
+            route_for_dp = [depot_node]
+        elif goal is not None:
+            route_for_dp = remaining + [depot_node]
+        else:
             self._fallbacks += 1
             goal = self.navigator._select_goal(
                 env,
@@ -407,18 +499,33 @@ class MathematicalProgrammingPolicy:
                 by_kind.get(ActionKind.CUSTOMER, []),
                 by_kind.get(ActionKind.DEPOT, []),
             )
+            route_for_dp = [int(goal)] if goal is not None else []
+
+        if self.parameters.use_route_charging_dp and route_for_dp:
+            dp_action = plan_route_charging_action(
+                env,
+                truck,
+                route_for_dp,
+                candidates,
+                by_kind,
+                energy_safety_factor=self.parameters.energy_safety_factor,
+            )
+            if dp_action is not None:
+                return dp_action
         return self.navigator.navigate_toward(env, truck, goal, candidates, by_kind)
 
-    def _next_planned_stop(self, env, plan: PlanSolution, truck) -> int | None:
-        """First stop on this truck's route that the fleet still owes."""
+    def _remaining_planned_stops(self, env, plan: PlanSolution, truck) -> list[int]:
+        """All stops still owed on this truck's route that fit remaining payload."""
         route = plan.routes.get(truck.truck_id, [])
         if not route:
-            return None
+            return []
         payload = (
             float(truck.remaining_payload)
             if truck.remaining_payload is not None
             else math.inf
         )
+        stops: list[int] = []
+        used_payload = 0.0
         for node in route:
             try:
                 task = env.task_registry.task_for_node(int(node))
@@ -428,7 +535,16 @@ class MathematicalProgrammingPolicy:
                 continue
             if task.status is TaskStatus.CLAIMED and task.claimed_by != truck.truck_id:
                 continue
-            if float(task.demand) > payload + 1e-9:
+            demand = float(task.demand)
+            if demand > payload + 1e-9:
                 continue
-            return int(node)
-        return None
+            if used_payload + demand > payload + 1e-9:
+                continue
+            stops.append(int(node))
+            used_payload += demand
+        return stops
+
+    def _next_planned_stop(self, env, plan: PlanSolution, truck) -> int | None:
+        """First stop on this truck's route that the fleet still owes."""
+        remaining = self._remaining_planned_stops(env, plan, truck)
+        return remaining[0] if remaining else None

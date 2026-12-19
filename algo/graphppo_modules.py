@@ -168,6 +168,7 @@ def _active_truck_context(tensors: CanonicalTensors) -> dict[str, torch.Tensor]:
     tc_valid = elig & tc_reach
     origin_cust_h = tc_h.masked_fill(~tc_valid, torch.inf).amin(dim=-1)
     origin_cust_e = (tc_e + escape_any_e).masked_fill(~tc_valid, torch.inf).amin(dim=-1)
+    origin_cont_cust_e = (tc_e + escape_continue_e).masked_fill(~tc_valid, torch.inf).amin(dim=-1)
 
     sc_pair = tensors.pairwise[("charger", "customer")]
     sc_mask = tensors.pairwise_mask[("charger", "customer")]
@@ -185,6 +186,12 @@ def _active_truck_context(tensors: CanonicalTensors) -> dict[str, torch.Tensor]:
 
     origin_goal_h = torch.where(has_work, origin_cust_h, origin_dep_h)
     origin_goal_e = torch.where(has_work, origin_cust_e, origin_dep_e)
+    owned_count = owned.sum(dim=1)
+    origin_cont_goal_e = torch.where(
+        has_work,
+        torch.where(owned_count > 1, origin_cont_cust_e, origin_cust_e),
+        origin_dep_e,
+    )
     chg_goal_h = torch.where(has_work.unsqueeze(-1), chg_cust_h, chg_dep_h)
     chg_goal_e = torch.where(has_work.unsqueeze(-1), chg_cust_e, chg_dep_e)
 
@@ -198,21 +205,40 @@ def _active_truck_context(tensors: CanonicalTensors) -> dict[str, torch.Tensor]:
         & (alpha_safe.unsqueeze(-1) * chg_goal_e <= capacity.unsqueeze(-1) + 1e-5)
     )
     d_chg = torch.where(direct_ok, chg_goal_h, torch.full_like(chg_goal_h, torch.inf))
+    direct_relax = (
+        avail_chg
+        & torch.isfinite(chg_goal_h)
+        & (chg_goal_e <= capacity.unsqueeze(-1) + 1e-5)
+    )
+    d_relax = torch.where(direct_relax, chg_goal_h, torch.full_like(chg_goal_h, torch.inf))
     ss_pair = tensors.pairwise[("charger", "charger")]
     ss_mask = tensors.pairwise_mask[("charger", "charger")]
-    ss_feas = (
+    ss_base = (
         (ss_pair[..., 2] > 0.5)
         & ss_mask
         & avail_chg.unsqueeze(1)
         & avail_chg.unsqueeze(2)
-        & (alpha_safe[:, None, None] * ss_pair[..., 0] <= capacity[:, None, None] + 1e-5)
     )
+    ss_feas = ss_base & (alpha_safe[:, None, None] * ss_pair[..., 0] <= capacity[:, None, None] + 1e-5)
+    ss_relax = ss_base & (ss_pair[..., 0] <= capacity[:, None, None] + 1e-5)
     ss_h = ss_pair[..., 1]
     for _ in range(5):
         cand = (ss_h + d_chg.unsqueeze(1)).masked_fill(~ss_feas, torch.inf).amin(dim=-1)
         d_chg = torch.minimum(d_chg, cand)
+        cand_rel = (ss_h + d_relax.unsqueeze(1)).masked_fill(~ss_relax, torch.inf).amin(dim=-1)
+        d_relax = torch.minimum(d_relax, cand_rel)
     has_feas_d = torch.isfinite(d_chg).any(dim=1, keepdim=True)
     chg_feas_h = torch.where(has_feas_d, d_chg, chg_goal_h)
+    chg_rank_h = torch.where(
+        torch.isfinite(d_chg),
+        d_chg,
+        torch.where(
+            torch.isfinite(d_relax),
+            1e3 + d_relax,
+            torch.where(torch.isfinite(chg_goal_h), 1e6 + chg_goal_h, torch.full_like(chg_goal_h, torch.inf)),
+        ),
+    )
+    origin_rank_h = chg_rank_h.masked_fill(~at_charger_vec, torch.inf).amin(dim=-1)
 
     ts_pair = tensors.pairwise[("truck", "charger")]
     ts_e = (ts_pair[..., 0] * active_f[:, :, None]).sum(dim=1)
@@ -266,6 +292,7 @@ def _active_truck_context(tensors: CanonicalTensors) -> dict[str, torch.Tensor]:
         "has_payload_limit": has_payload_limit,
         "alpha_safe": alpha_safe,
         "unassigned": unassigned,
+        "unowned_unassigned": unowned_elig,
         "owned": owned,
         "has_owned": has_owned,
         "elig": elig,
@@ -279,10 +306,14 @@ def _active_truck_context(tensors: CanonicalTensors) -> dict[str, torch.Tensor]:
         "escape_continue_e": escape_continue_e,
         "origin_goal_h": origin_goal_h,
         "origin_goal_e": origin_goal_e,
+        "origin_cont_goal_e": origin_cont_goal_e,
         "chg_goal_h": chg_goal_h,
         "chg_goal_e": chg_goal_e,
         "origin_feas_h": origin_feas_h,
         "chg_feas_h": chg_feas_h,
+        "origin_rank_h": origin_rank_h,
+        "chg_rank_h": chg_rank_h,
+        "tc_e": tc_e,
         "ts_e": ts_e,
         "ts_r": ts_r,
         "origin_dep_h": origin_dep_h,
@@ -290,7 +321,7 @@ def _active_truck_context(tensors: CanonicalTensors) -> dict[str, torch.Tensor]:
         "other_net_cap": other_net_cap,
         "other_unlimited": other_unlimited,
         "demand": demand,
-        "owned_count": owned.sum(dim=1),
+        "owned_count": owned_count,
     }
 
 
@@ -301,18 +332,26 @@ def _payload_can_fit(
     valid_demands: torch.Tensor,
     any_unlimited: torch.Tensor,
 ) -> torch.Tensor:
-    """Necessary multi-bin payload packing check over remaining unassigned work."""
-    total_ok = caps.sum(dim=-1) + 1e-5 >= (
-        demands * valid_demands.to(demands.dtype)
-    ).sum(dim=-1)
-    pos_dem = valid_demands & (demands > 1e-5)
-    t = demands.clamp_min(1e-5)
-    needed = (
-        pos_dem.unsqueeze(-2) & (demands.unsqueeze(-2) >= demands.unsqueeze(-1) - 1e-5)
-    ).sum(dim=-1)
-    slots = torch.floor((caps.unsqueeze(-2) + 1e-5) / t.unsqueeze(-1)).sum(dim=-1)
-    slot_ok = (~pos_dem | (slots + 1e-5 >= needed.to(slots.dtype))).all(dim=-1)
-    return any_unlimited | (~valid_demands.any(dim=-1)) | (total_ok & slot_ok)
+    """Vectorized Best-Fit Decreasing (BFD) bin-packing check over unassigned demands."""
+    eff_valid = valid_demands & (~any_unlimited.unsqueeze(-1))
+    ok = torch.ones_like(valid_demands[..., 0], dtype=torch.bool)
+    max_k = int(eff_valid.sum(dim=-1).amax().item())
+    if max_k == 0:
+        return ok
+    d = torch.where(eff_valid, demands.clamp_min(0.0), torch.zeros_like(demands))
+    d_sorted, _ = torch.sort(d, dim=-1, descending=True)
+    rem = caps.clamp_min(0.0).clone()
+    for j in range(max_k):
+        dj = d_sorted[..., j]
+        active = dj > 1e-5
+        fits = rem + 1e-5 >= dj.unsqueeze(-1)
+        any_fit = fits.any(dim=-1)
+        ok = ok & (~active | any_fit)
+        score = torch.where(fits, rem, torch.full_like(rem, torch.inf))
+        best_bin = score.argmin(dim=-1, keepdim=True)
+        delta = torch.where(active & any_fit, -dj, torch.zeros_like(dj)).unsqueeze(-1)
+        rem.scatter_add_(-1, best_bin, delta)
+    return any_unlimited | ok
 
 
 @torch.no_grad()
@@ -343,7 +382,7 @@ def apply_graphppo_safety_mask(
 
     # Rule 1: Customer single-station / continuation escape energy + residual packing check.
     # Determine if the active truck must still serve another customer after picking d.
-    total_unassigned_demand = (ctx["demand"] * ctx["unassigned"].to(ctx["demand"].dtype)).sum(dim=1, keepdim=True)
+    total_unassigned_demand = (ctx["demand"] * ctx["unowned_unassigned"].to(ctx["demand"].dtype)).sum(dim=1, keepdim=True)
     other_total_cap = ctx["other_net_cap"].sum(dim=1, keepdim=True)
     other_max_cap = ctx["other_net_cap"].amax(dim=1, keepdim=True)
     any_other_unlimited = ctx["other_unlimited"].any(dim=1, keepdim=True)
@@ -356,7 +395,7 @@ def apply_graphppo_safety_mask(
     # Check if there is any unassigned customer other than target d whose demand > other_max_cap.
     c_match_f = ctx["c_match"].to(ctx["demand"].dtype)
     other_unassigned_dem = torch.where(
-        ctx["unassigned"].unsqueeze(1) & (~ctx["c_match"]),
+        ctx["unowned_unassigned"].unsqueeze(1) & (~ctx["c_match"]),
         ctx["demand"].unsqueeze(1),
         torch.zeros_like(c_match_f),
     )
@@ -378,8 +417,8 @@ def apply_graphppo_safety_mask(
         (active_rem_after.unsqueeze(-1), ctx["other_net_cap"].unsqueeze(1).expand(-1, A, -1)),
         dim=-1,
     )
-    rem_unassigned = ctx["unassigned"].unsqueeze(1) & (~ctx["c_match"])
-    any_unl = (~ctx["has_payload_limit"]).unsqueeze(-1) | any_other_unlimited
+    rem_unassigned = ctx["unowned_unassigned"].unsqueeze(1) & (~ctx["c_match"])
+    any_unl = (~ctx["has_payload_limit"]).unsqueeze(-1) | any_other_unlimited | ctx["has_owned"].unsqueeze(-1)
     pack_ok = _payload_can_fit(
         caps_after_d,
         ctx["demand"].unsqueeze(1).expand(-1, A, -1),
@@ -388,8 +427,26 @@ def apply_graphppo_safety_mask(
     )
     pack_guard = ctx["has_owned"].unsqueeze(-1) | pack_ok
 
+    capacity = ctx["capacity"].unsqueeze(-1)
     post_batt = battery - req_e
-    safe_cust_strict = (post_batt + 1e-5 >= alpha * req_escape) & pack_guard
+    prog_chg_mask = (
+        ctx["avail_chg"]
+        & ctx["ts_r"]
+        & (ctx["chg_rank_h"] < 1e5)
+        & (ctx["chg_rank_h"] < ctx["origin_rank_h"].unsqueeze(-1) - 1e-4)
+    )
+    nom_leg_e = torch.where(
+        ctx["c_match"].any(dim=-1),
+        torch.bmm(c_match_f, ctx["tc_e"].unsqueeze(-1)).squeeze(-1),
+        req_e / alpha.clamp_min(1.0),
+    )
+    tight_cap_ok = (
+        ctx["at_charger"].unsqueeze(-1)
+        & ((req_e + alpha * req_escape) > capacity + 1e-5)
+        & (battery >= 0.99 * capacity - 1e-5)
+        & (battery - 1.05 * nom_leg_e + 1e-5 >= alpha * req_escape)
+    )
+    safe_cust_strict = ((post_batt + 1e-5 >= alpha * req_escape) | tight_cap_ok) & pack_guard
     safe_cust_rel_pack = (post_batt + 1e-5 >= req_escape) & pack_guard
     safe_cust_relaxed = post_batt + 1e-5 >= req_escape
 
@@ -411,8 +468,8 @@ def apply_graphppo_safety_mask(
         ~_payload_can_fit(
             ctx["other_net_cap"],
             ctx["demand"],
-            ctx["unassigned"],
-            any_other_unlimited.squeeze(-1),
+            ctx["unowned_unassigned"],
+            any_other_unlimited.squeeze(-1) | ctx["has_owned"],
         ).unsqueeze(-1)
     )
     mask_r2 = mask_r1 & (~is_depot | ~forbid_depot)
@@ -426,10 +483,10 @@ def apply_graphppo_safety_mask(
     empty_r3 = (mask_r3.sum(dim=1) == 0) & (mask_r2.sum(dim=1) > 0)
     mask_r3 = torch.where(empty_r3.unsqueeze(-1), mask_r2, mask_r3)
 
-    # Rule 4: Anti-oscillation strict progress on battery-feasible charger-to-charger hops.
-    s_match_f = ctx["s_match"].to(ctx["chg_feas_h"].dtype)
-    chg_h = torch.bmm(s_match_f, ctx["chg_feas_h"].unsqueeze(-1)).squeeze(-1)
-    orig_h = ctx["origin_feas_h"].unsqueeze(-1)
+    # Rule 4: Anti-oscillation strict progress on tiered battery-feasible charger-to-charger hops.
+    s_match_f = ctx["s_match"].to(ctx["chg_rank_h"].dtype)
+    chg_h = torch.bmm(s_match_f, ctx["chg_rank_h"].unsqueeze(-1)).squeeze(-1)
+    orig_h = ctx["origin_rank_h"].unsqueeze(-1)
     progresses = torch.isfinite(chg_h) & (chg_h < orig_h - 1e-4)
     enforce_prog = ctx["at_charger"].unsqueeze(-1) & torch.isfinite(orig_h)
     mask_r4 = mask_r3 & (~(enforce_prog & is_chg) | progresses)
@@ -442,11 +499,14 @@ def apply_graphppo_safety_mask(
     no_prog_chg = ~((mask_r4 & is_chg).any(dim=1, keepdim=True))
     has_charge = (mask_r4 & is_charge).any(dim=1, keepdim=True)
     u_target = act[..., _A_CHARGE].clamp(0.0, 1.0)
-    capacity = ctx["capacity"].unsqueeze(-1)
-    orig_goal_e = ctx["origin_goal_e"].unsqueeze(-1)
-    prog_chg_mask = ctx["avail_chg"] & ctx["ts_r"] & torch.isfinite(ctx["chg_feas_h"]) & (ctx["chg_feas_h"] < ctx["origin_feas_h"].unsqueeze(-1) - 1e-4)
+    orig_eff_e = torch.where(
+        ctx["origin_cont_goal_e"] <= ctx["capacity"] + 1e-5,
+        ctx["origin_cont_goal_e"],
+        ctx["origin_goal_e"],
+    ).unsqueeze(-1)
     min_prog_e = ctx["ts_e"].masked_fill(~prog_chg_mask, torch.inf).amin(dim=-1, keepdim=True)
-    multi_hop = alpha * orig_goal_e > capacity
+    eff_orig_req = torch.minimum(alpha * orig_eff_e, 0.995 * capacity)
+    multi_hop = orig_eff_e > capacity + 1e-5
     multi_req_ok = torch.isfinite(min_prog_e) & (alpha * min_prog_e <= capacity + 1e-5)
     multi_suff = torch.where(
         multi_req_ok,
@@ -456,7 +516,7 @@ def apply_graphppo_safety_mask(
     charge_suff = torch.where(
         multi_hop,
         multi_suff,
-        u_target * capacity + 1e-5 >= alpha * orig_goal_e,
+        u_target * capacity + 1e-5 >= eff_orig_req,
     )
     enforce_chg_suff = ctx["at_charger"].unsqueeze(-1) & no_nav_goal & no_prog_chg & has_charge
     mask_r4b = mask_r4 & (~(enforce_chg_suff & is_charge) | charge_suff)

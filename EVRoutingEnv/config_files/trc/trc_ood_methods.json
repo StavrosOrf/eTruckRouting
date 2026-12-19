@@ -1,20 +1,62 @@
 {
   "heuristic": {
     "baseline": "heuristic",
-    "parameters": {"energy_safety_factor": 1.15, "target_soc": 0.8}
+    "parameters": {
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8
+    }
   },
   "alns": {
     "baseline": "alns",
-    "parameters": {"objective": "total_time", "time_limit_seconds": 10.0, "energy_safety_factor": 1.15, "target_soc": 1.0}
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 10.0,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
+    }
   },
   "cpsat": {
     "baseline": "cpsat",
-    "parameters": {"objective": "total_time", "time_limit_seconds": 10.0, "workers": 4, "energy_safety_factor": 1.15}
+    "parameters": {
+      "objective": "total_time",
+      "time_limit_seconds": 10.0,
+      "workers": 4,
+      "energy_safety_factor": 1.15,
+      "target_soc": 0.8,
+      "respect_planned_routes": true,
+      "use_route_charging_dp": true
+    }
   },
-  "graphppo_full_s0": {"checkpoint": "results/trc/mode1_train/graphppo_full_s0", "prefix": "best", "deterministic": true},
-  "graphppo_full_s1": {"checkpoint": "results/trc/mode1_train/graphppo_full_s1", "prefix": "best", "deterministic": true},
-  "graphppo_full_s2": {"checkpoint": "results/trc/mode1_train/graphppo_full_s2", "prefix": "best", "deterministic": true},
-  "attention_rl_s0": {"checkpoint": "results/trc/mode1_train/attention_rl_s0", "prefix": "best", "deterministic": true},
-  "attention_rl_s1": {"checkpoint": "results/trc/mode1_train/attention_rl_s1", "prefix": "best", "deterministic": true},
-  "attention_rl_s2": {"checkpoint": "results/trc/mode1_train/attention_rl_s2", "prefix": "best", "deterministic": true}
+  "graphppo_full_s0": {
+    "checkpoint": "results/trc/mode1_train/graphppo_full_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "graphppo_full_s1": {
+    "checkpoint": "results/trc/mode1_train/graphppo_full_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "graphppo_full_s2": {
+    "checkpoint": "results/trc/mode1_train/graphppo_full_s2",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "attention_rl_s0": {
+    "checkpoint": "results/trc/mode1_train/attention_rl_s0",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "attention_rl_s1": {
+    "checkpoint": "results/trc/mode1_train/attention_rl_s1",
+    "prefix": "best",
+    "deterministic": true
+  },
+  "attention_rl_s2": {
+    "checkpoint": "results/trc/mode1_train/attention_rl_s2",
+    "prefix": "best",
+    "deterministic": true
+  }
 }

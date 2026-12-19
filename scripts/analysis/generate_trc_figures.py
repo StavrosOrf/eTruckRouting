@@ -132,22 +132,37 @@ def plot_mode2_win_rates(summary: dict, latex_dir: Path, allow_incomplete: bool)
     if not scales:
         return
 
-    methods = ["ALNS", "Heuristic", "Attention-RL", "GraphPPO"]
+    method_order = ["CP-SAT", "ALNS", "MPC", "Heuristic", "Attention-RL", "GraphPPO"]
+    present = {m for s in scales for m in win_rates[s]["win_rates_pct"].keys()}
+    methods = [m for m in method_order if m in present]
+    for m in sorted(present):
+        if m not in methods:
+            methods.append(m)
     colors = {
+        "CP-SAT": "#D55E00",
         "ALNS": "#CC79A7",
+        "MPC": "#009E73",
         "Heuristic": "#E69F00",
         "Attention-RL": "#56B4E9",
         "GraphPPO": "#0072B2",
     }
 
     x = np.arange(len(scales))
-    width = 0.19
+    width = min(0.19, 0.80 / max(1, len(methods)))
     fig, ax = plt.subplots(figsize=(7.6, 3.5))
 
     for idx, m in enumerate(methods):
         vals = [float(win_rates[s]["win_rates_pct"].get(m, 0.0)) for s in scales]
-        offset = (idx - 1.5) * width
-        bars = ax.bar(x + offset, vals, width=width * 0.94, label=m, color=colors[m], edgecolor="black", linewidth=0.4)
+        offset = (idx - (len(methods) - 1) / 2.0) * width
+        bars = ax.bar(
+            x + offset,
+            vals,
+            width=width * 0.94,
+            label=m,
+            color=colors.get(m, "#777777"),
+            edgecolor="black",
+            linewidth=0.4,
+        )
         for bar, v in zip(bars, vals, strict=True):
             if v > 0.0:
                 ax.text(
@@ -156,7 +171,7 @@ def plot_mode2_win_rates(summary: dict, latex_dir: Path, allow_incomplete: bool)
                     f"{v:.1f}",
                     ha="center",
                     va="bottom",
-                    fontsize=7.2,
+                    fontsize=6.4 if len(methods) > 4 else 7.2,
                 )
 
     ax.set_xticks(x)
@@ -165,7 +180,12 @@ def plot_mode2_win_rates(summary: dict, latex_dir: Path, allow_incomplete: bool)
     ax.set_xlabel("Mode II corridor fleet scale")
     ax.set_ylim(0.0, max(50.0, max(win_rates[s]["win_rates_pct"].get(m, 0.0) for s in scales for m in methods) + 8.0))
     ax.grid(True, axis="y", alpha=0.25, lw=0.6)
-    ax.legend(loc="upper right", frameon=True, framealpha=0.9)
+    ax.legend(
+        loc="upper right",
+        ncol=2 if len(methods) > 4 else 1,
+        frameon=True,
+        framealpha=0.9,
+    )
     fig.tight_layout()
     out = latex_dir / "win_rates.pdf"
     fig.savefig(out, bbox_inches="tight")

@@ -594,7 +594,7 @@ class RollingHorizonMPCPolicy:
     def _other_active_truck_coverage(
         self, env, truck, options: list[int]
     ) -> tuple[bool, list[int]]:
-        """Check whether already-active trucks cover remaining demand.
+        """Check whether already-active trucks can pack all unassigned demand.
 
         Returns ``(active_trucks_suffice, voronoi_options_for_this_truck)``.
         """
@@ -611,20 +611,18 @@ class RollingHorizonMPCPolicy:
             return False, options
 
         # Compute net remaining payload for each active truck, accounting for
-        # any task already claimed by it (conservative).
+        # any task already claimed by it.
         claimed_by_truck: dict[int, float] = {}
-        unassigned_demand = 0.0
+        unassigned_demands: list[float] = []
         for task in env.task_registry.tasks():
             if task.status is TaskStatus.UNASSIGNED:
-                unassigned_demand += float(task.demand)
+                unassigned_demands.append(float(task.demand))
             elif task.status is TaskStatus.CLAIMED:
                 claimed_by_truck[task.claimed_by] = (
                     claimed_by_truck.get(task.claimed_by, 0.0) + float(task.demand)
                 )
 
-        # Avoid subtracting demand twice if a truck's remaining_payload only
-        # decrements on delivery completion.
-        other_free_payload = 0.0
+        bins: list[float] = []
         for t in other_active:
             rem = (
                 float(t.remaining_payload)
@@ -632,34 +630,41 @@ class RollingHorizonMPCPolicy:
                 else math.inf
             )
             if math.isfinite(rem):
-                other_free_payload += max(0.0, rem - claimed_by_truck.get(t.truck_id, 0.0))
+                bins.append(max(0.0, rem - claimed_by_truck.get(t.truck_id, 0.0)))
             else:
-                other_free_payload = math.inf
-                break
+                bins.append(math.inf)
 
-        # Active trucks suffice if they can carry all remaining unassigned demand
-        # (with a small buffer so we don't starve a late high-demand customer).
-        active_suffice = other_free_payload >= unassigned_demand - 1e-9
+        # Conservative First-Fit-Decreasing bin-packing check with 10% slack
+        # so we don't strand the fleet on a late tight customer demand.
+        active_suffice = True
+        if all(math.isfinite(b) for b in bins):
+            rem_bins = list(bins)
+            for d in sorted(unassigned_demands, reverse=True):
+                placed = False
+                for idx in range(len(rem_bins)):
+                    if rem_bins[idx] >= d + 1e-9:
+                        rem_bins[idx] -= d
+                        placed = True
+                        break
+                if not placed:
+                    active_suffice = False
+                    break
+            if active_suffice:
+                total_free = sum(bins)
+                total_unassigned = sum(unassigned_demands)
+                # Keep one extra truck's headroom against dynamic splits.
+                if total_free < 1.15 * total_unassigned:
+                    active_suffice = False
 
-        # Voronoi partition: keep options that are closer to this truck than to
-        # any other active truck (using nominal travel time from reference node).
+        # Voronoi partition: keep options closer to this truck than to any
+        # other active truck with capacity to take that customer.
         origin = int(truck.current_node)
         voronoi: list[int] = []
         for node in options:
             own_dist = _travel_hours(env, origin, node)
             demand = _demand_for_node(env, node)
             best_other = math.inf
-            for t in other_active:
-                rem = (
-                    float(t.remaining_payload)
-                    if t.remaining_payload is not None
-                    else math.inf
-                )
-                net_rem = (
-                    rem - claimed_by_truck.get(t.truck_id, 0.0)
-                    if math.isfinite(rem)
-                    else math.inf
-                )
+            for t, net_rem in zip(other_active, bins):
                 if net_rem < demand - 1e-9:
                     continue
                 ref = (
@@ -708,23 +713,19 @@ class RollingHorizonMPCPolicy:
                 for task in env.task_registry.tasks()
             )
             if not has_own_claim:
+                is_idle_at_depot = int(truck.current_node) == depot_node
                 active_suffice, voronoi = self._other_active_truck_coverage(
                     env, truck, options
                 )
-                if active_suffice:
-                    if not voronoi:
-                        if by_kind.get(ActionKind.DEPOT):
-                            return [depot_node]
-                    else:
-                        # Prefer customers in this truck's Voronoi cell, but if
-                        # this truck is idle at the depot and active trucks can
-                        # already cover everything comfortably, only dispatch if
-                        # a customer is substantially closer to the depot than
-                        # to any active truck.
-                        is_idle_at_depot = int(truck.current_node) == depot_node
-                        if is_idle_at_depot and by_kind.get(ActionKind.DEPOT):
-                            return [depot_node]
-                        options = voronoi
+                # Only skip dispatching an idle truck at the depot when already
+                # active trucks can pack every remaining customer with slack.
+                # An already-dispatched truck never retires prematurely while
+                # unassigned customers still fit its payload (avoids deadlock
+                # where two active trucks both expect the other to finish).
+                if is_idle_at_depot and active_suffice and by_kind.get(ActionKind.DEPOT):
+                    return [depot_node]
+                if voronoi:
+                    options = voronoi
 
         state = _NominalState(
             node=int(truck.current_node),

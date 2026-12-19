@@ -23,6 +23,8 @@ from typing import Iterable
 from EVRoutingEnv.baselines.heuristics.canonical_baselines import (
     CandidateAction,
     _energy,
+    _nearest_exit_energy,
+    _pending_customer_nodes,
     _travel_hours,
     component_action,
     nominal_charge_hours,
@@ -119,6 +121,21 @@ def _top_chargers_for_leg(
     return [(c, t1, wait, t2) for _, c, t1, wait, t2 in scored[:limit]]
 
 
+def _effective_safety(env, energy_safety_factor: float) -> float:
+    """Match the simulator's hard feasibility energy multiplier floor.
+
+    Under energy uncertainty the hard mask rejects any leg whose battery is
+    below ``max_energy_multiplier * E_nom``. Planning with a smaller safety
+    factor causes a truck to charge just under the mask threshold and then
+    ping-pong between chargers.
+    """
+    safety = max(1.0, float(energy_safety_factor))
+    traffic = getattr(env, "traffic_config", None) or {}
+    if traffic.get("enable_energy_uncertainty", False):
+        safety = max(safety, float(traffic.get("max_energy_multiplier", 1.0)))
+    return safety
+
+
 def _best_charger_detour_cost(
     env,
     source: int,
@@ -131,6 +148,7 @@ def _best_charger_detour_cost(
     limit: int = 8,
 ) -> float | None:
     """Best nominal detour time (travel + wait + charge + onward) via one charger."""
+    safety = _effective_safety(env, energy_safety_factor)
     top = _top_chargers_for_leg(
         env, source, target, limit, include_live_wait, capacity
     )
@@ -142,10 +160,10 @@ def _best_charger_detour_cost(
         e2 = _energy(env, c, target)
         if not math.isfinite(e1) or not math.isfinite(e2):
             continue
-        if current_battery < energy_safety_factor * e1:
+        if current_battery < safety * e1:
             continue
-        needed_soc = min(1.0, max(target_soc, energy_safety_factor * e2 / max(capacity, 1e-9)))
-        if needed_soc * capacity < energy_safety_factor * e2:
+        needed_soc = min(1.0, max(target_soc, safety * e2 / max(capacity, 1e-9)))
+        if needed_soc * capacity < safety * e2:
             continue
         arr_soc = max(0.0, (current_battery - e1) / max(capacity, 1e-9))
         chg_h = nominal_charge_hours(env, c, arr_soc, needed_soc, capacity)
@@ -210,7 +228,7 @@ def plan_route_charging_action(
         return None
     current_soc = max(0.0, min(1.0, float(truck.current_battery) / capacity))
     current_soc_pct = int(math.floor(current_soc * 100.0 + 1e-9))
-    safety = max(1.0, float(energy_safety_factor))
+    safety = _effective_safety(env, energy_safety_factor)
     levels = _charge_levels(env)
 
     # Index hard-feasible actions available right now (at leg 0).
@@ -247,11 +265,23 @@ def plan_route_charging_action(
         return None
 
     # Propagate forward across legs: origin -> stops[0] -> stops[1] -> ... -> stops[-1]
+    depot_node = int(env.joint_instance.depot_node)
+    final_exit_req_pct = 0.0
+    if stops[-1] != depot_node:
+        exit_e = _nearest_exit_energy(
+            env, stops[-1], _pending_customer_nodes(env), exclude=stops[-1]
+        )
+        final_exit_req_pct = (
+            (safety * exit_e / capacity) * 100.0 if math.isfinite(exit_e) else math.inf
+        )
+
     nodes = [origin] + stops
     for leg_idx in range(len(nodes) - 1):
         u = nodes[leg_idx]
         v = nodes[leg_idx + 1]
         is_first_leg = leg_idx == 0
+        is_last_leg = leg_idx == len(nodes) - 2
+        min_exit_pct = final_exit_req_pct if is_last_leg else 0.0
 
         e_uv = _energy(env, u, v)
         t_uv = _travel_hours(env, u, v)
@@ -340,11 +370,14 @@ def plan_route_charging_action(
                 if not leaving_now or direct_act_idx is not None:
                     new_soc = max(0.0, soc - safety * e_uv / capacity)
                     new_pct = int(math.floor(new_soc * 100.0 + 1e-9))
-                    new_cost = cost_so_far + t_uv
-                    chosen_first = direct_act_idx if leaving_now else first_act
-                    prev = next_states.get(new_pct)
-                    if prev is None or new_cost < prev[0] - 1e-9:
-                        next_states[new_pct] = (new_cost, chosen_first)
+                    if new_pct + 1e-9 < min_exit_pct:
+                        pass
+                    else:
+                        new_cost = cost_so_far + t_uv
+                        chosen_first = direct_act_idx if leaving_now else first_act
+                        prev = next_states.get(new_pct)
+                        if prev is None or new_cost < prev[0] - 1e-9:
+                            next_states[new_pct] = (new_cost, chosen_first)
 
             # (b) One-charger detour u -> c -> v charging to level L
             charger_list = prep_direct if leaving_now else prep_any
@@ -373,6 +406,8 @@ def plan_route_charging_action(
                         end_soc = lvl
                     new_soc = max(0.0, end_soc - req2_pct_frac)
                     new_pct = int(math.floor(new_soc * 100.0 + 1e-9))
+                    if new_pct + 1e-9 < min_exit_pct:
+                        continue
                     new_cost = base_cost + chg_h
                     prev = next_states.get(new_pct)
                     if prev is None or new_cost < prev[0] - 1e-9:

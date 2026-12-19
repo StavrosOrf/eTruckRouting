@@ -51,7 +51,9 @@ OOD_GROUPS: dict[str, tuple[str, ...]] = {
 }
 MODE2_EXPECTED_FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
     "1t3s": {
+        "cpsat": ("cpsat",),
         "alns": ("alns",),
+        "mpc": ("mpc",),
         "heuristic": ("heuristic",),
         "graphppo_native": (
             "m2_1t3s_graphppo_s0",
@@ -70,7 +72,9 @@ MODE2_EXPECTED_FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
     },
     "10t3s": {
+        "cpsat": ("cpsat",),
         "alns": ("alns",),
+        "mpc": ("mpc",),
         "heuristic": ("heuristic",),
         "graphppo_native": (
             "m2_10t3s_graphppo_s0",
@@ -84,7 +88,9 @@ MODE2_EXPECTED_FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
     },
     "30t3s": {
+        "cpsat": ("cpsat",),
         "alns": ("alns",),
+        "mpc": ("mpc",),
         "heuristic": ("heuristic",),
         "graphppo_scratch": (
             "m2_30t3s_graphppo_s0",
@@ -104,7 +110,9 @@ MODE2_EXPECTED_FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
     },
     "50t3s": {
+        "cpsat": ("cpsat",),
         "alns": ("alns",),
+        "mpc": ("mpc",),
         "heuristic": ("heuristic",),
         "graphppo_scratch": (
             "m2_50t3s_graphppo_s0",
@@ -319,7 +327,9 @@ def compute_mode2_win_rates(
 ) -> dict[str, Any]:
     """Compute episode-wise best-operating-time win rates across competitor families."""
     competitors = {
+        "CP-SAT": runs_by_family.get("cpsat", []),
         "ALNS": runs_by_family.get("alns", []),
+        "MPC": runs_by_family.get("mpc", []),
         "Heuristic": runs_by_family.get("heuristic", []),
         "Attention-RL": runs_by_family.get(
             "attention_native", runs_by_family.get("attention_10t3s_zs", [])
@@ -540,8 +550,8 @@ def main() -> None:
         "|---|---|---:|---:|---|---:|---:|",
     ]
     for label, key in (
-        ("CP-SAT (10s)", "cpsat"),
-        ("ALNS (10s)", "alns"),
+        ("CP-SAT (60s)", "cpsat"),
+        ("ALNS (60s, 50k)", "alns"),
         ("Rolling-Horizon MPC", "mpc"),
         ("Queue-Aware Heuristic", "heuristic"),
         ("Unmasked PPO", "unmasked_ppo"),
@@ -618,8 +628,8 @@ def main() -> None:
         [
             "",
             "## Table: Mode II Corridor Scaling (200 Test Seeds/Scale)",
-            "| Scale | ALNS | Heuristic | Attention-RL (native/ZS) | GraphPPO (scratch / ZS) | GraphPPO (native / FT) |",
-            "|---|---|---|---|---|---|",
+            "| Scale | CP-SAT | ALNS | MPC | Heuristic | Attention-RL (native/ZS) | GraphPPO (scratch / ZS) | GraphPPO (native / FT) |",
+            "|---|---|---|---|---|---|---|---|",
         ]
     )
     for scale in ("1t3s", "10t3s", "30t3s", "50t3s"):
@@ -642,7 +652,7 @@ def main() -> None:
         main_k = "graphppo_native" if scale in ("1t3s", "10t3s") else "graphppo_ft"
         zs_note = f" / ZS: {_cell('graphppo_10t3s_zs')}" if scale in ("30t3s", "50t3s") else ""
         lines.append(
-            f"| {scale.upper()} | {_cell('alns')} | {_cell('heuristic')} | {_cell(att_k)} | "
+            f"| {scale.upper()} | {_cell('cpsat')} | {_cell('alns')} | {_cell('mpc')} | {_cell('heuristic')} | {_cell(att_k)} | "
             f"{_cell(scr_k) if scr_k != '--' else '--'}{zs_note} | {_cell(main_k)} |"
         )
 
